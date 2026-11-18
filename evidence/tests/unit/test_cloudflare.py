@@ -11,6 +11,7 @@ from locus.evidence.cloudflare import (
     account_and_token,
     r2_s3_credentials,
 )
+from locus.evidence.refusal import Refused
 
 ACCOUNT = "acc1234567890"
 TOKEN = "cf-token-value"
@@ -95,10 +96,10 @@ def test_a_rejected_token_fails_loud(monkeypatch, tmp_path):
 def test_a_cloudflare_only_plane_fails_loud_on_a_missing_declaration(monkeypatch):
     monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
     monkeypatch.setenv("CLOUDFLARE_API_TOKEN", TOKEN)
-    with pytest.raises(SystemExit, match="Cloudflare-only plane"):
+    with pytest.raises(Refused, match="Cloudflare-only plane"):
         account_and_token("telemetry")
 
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", ACCOUNT)
     monkeypatch.delenv("CLOUDFLARE_API_TOKEN")
-    with pytest.raises(SystemExit, match="CLOUDFLARE_API_TOKEN is not set"):
+    with pytest.raises(Refused, match="CLOUDFLARE_API_TOKEN is not set"):
         account_and_token("telemetry")

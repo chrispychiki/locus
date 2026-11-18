@@ -7,6 +7,7 @@ import locus.analysis.mlx.fused_attention as fa
 import mlx.core as mx
 import pytest
 from locus.analysis.mlx.fused_attention import install_fused_attention
+from locus.evidence.refusal import Refused
 from mlx_vlm.models import base
 from mlx_vlm.models.qwen3_5 import language
 
@@ -47,7 +48,7 @@ class TestInstall:
     def test_refuses_boot_on_upstream_source_drift(self, monkeypatch, pin):
         monkeypatch.setattr(fa, pin, "0" * 64)
         before = language.scaled_dot_product_attention
-        with pytest.raises(SystemExit, match="upstream drift"):
+        with pytest.raises(Refused, match="upstream drift"):
             install_fused_attention()
         assert language.scaled_dot_product_attention is before
 

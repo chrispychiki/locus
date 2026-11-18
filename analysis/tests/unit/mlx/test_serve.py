@@ -16,6 +16,7 @@ from locus.analysis.mlx.serve import (
     HealthMemoryMiddleware,
     TelemetryMiddleware,
 )
+from locus.evidence.refusal import Refused
 
 # A generating route — what the middlewares gate.
 CHAT = {"type": "http", "path": "/v1/chat/completions"}
@@ -1118,7 +1119,7 @@ class TestEmbedStep:
 
         monkeypatch.setattr(serve, "EXPECTED_GPU_EMBED_SHA256", "0" * 64)
         before = generation.ResponseGenerator._gpu_embed
-        with pytest.raises(SystemExit, match="upstream drift"):
+        with pytest.raises(Refused, match="upstream drift"):
             serve.install_embed_step()
         assert generation.ResponseGenerator._gpu_embed is before
 
@@ -1253,7 +1254,7 @@ class TestGpuTracking:
             serve.EXPECTED_GPU_LIFECYCLE_SHA256, "ResponseGenerator._step", "0" * 64
         )
         before = generation.QueuedGenerationRequest
-        with pytest.raises(SystemExit, match="upstream drift"):
+        with pytest.raises(Refused, match="upstream drift"):
             serve.install_gpu_tracking(Admission())
         assert generation.QueuedGenerationRequest is before
 

@@ -6,6 +6,7 @@ The count runs the patched functions in this process (count.py), so its renderin
 import pytest
 from locus.analysis.mlx import chat_turns, count
 from locus.analysis.model.cards import load_card
+from locus.evidence.refusal import Refused
 from mlx_vlm.server import openai
 from PIL import Image
 
@@ -201,7 +202,7 @@ def test_refuses_on_upstream_source_drift_and_swaps_nothing(
     monkeypatch, uninstalled, what
 ):
     monkeypatch.setitem(chat_turns.EXPECTED_SHA256, what, "0" * 64)
-    with pytest.raises(SystemExit, match="upstream drift"):
+    with pytest.raises(Refused, match="upstream drift"):
         chat_turns.install_chat_turns()
     assert _codes() == uninstalled
     assert chat_turns._installed is False
@@ -214,6 +215,6 @@ def test_refuses_when_a_rewritten_line_is_not_there_exactly_once_and_swaps_nothi
     monkeypatch.setitem(
         chat_turns.REWRITES, what, [("a line upstream never wrote", "anything")]
     )
-    with pytest.raises(SystemExit, match="holds 0 copies"):
+    with pytest.raises(Refused, match="holds 0 copies"):
         chat_turns.install_chat_turns()
     assert _codes() == uninstalled

@@ -4,6 +4,7 @@ import urllib.error
 
 import pytest
 from locus.evidence import usage
+from locus.evidence.refusal import Refused
 
 
 class FakeResponse:
@@ -58,7 +59,7 @@ def test_usage_query_surfaces_graphql_errors_and_names_the_scope(monkeypatch):
             }
         ),
     )
-    with pytest.raises(SystemExit) as caught:
+    with pytest.raises(Refused) as caught:
         usage.usage_query("query { viewer }")
     assert "not authorized" in str(caught.value)
     assert "Account Analytics: Read" in str(caught.value)
@@ -67,11 +68,11 @@ def test_usage_query_surfaces_graphql_errors_and_names_the_scope(monkeypatch):
 def test_usage_query_fails_loud_without_token_or_account(monkeypatch):
     monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct1")
-    with pytest.raises(SystemExit, match="CLOUDFLARE_API_TOKEN"):
+    with pytest.raises(Refused, match="CLOUDFLARE_API_TOKEN"):
         usage.usage_query("query { viewer }")
 
     monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
-    with pytest.raises(SystemExit, match="CLOUDFLARE_ACCOUNT_ID is not set"):
+    with pytest.raises(Refused, match="CLOUDFLARE_ACCOUNT_ID is not set"):
         usage.usage_query("query { viewer }")
 
 
@@ -85,5 +86,5 @@ def test_usage_query_surfaces_http_errors(monkeypatch):
         )
 
     monkeypatch.setattr(usage.urllib.request, "urlopen", fake_urlopen)
-    with pytest.raises(SystemExit, match="500.*server broke"):
+    with pytest.raises(Refused, match="500.*server broke"):
         usage.usage_query("query { viewer }")

@@ -8,9 +8,11 @@ The lockfile resolves the mlx extra to the pinned upstream, so a mismatch is onl
 import hashlib
 import inspect
 
+from locus.evidence.refusal import Refused
+
 
 def refuse(patch: str, what: str, detail: str, owes: str) -> None:
-    raise SystemExit(
+    raise Refused(
         f"{patch}: upstream drift — {what} {detail} (mlx-vlm changed). This code was "
         f"validated against the exact pinned source, so it refuses rather than run "
         f"unjudged behavior at a pinned point. {owes}"

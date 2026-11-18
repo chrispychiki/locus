@@ -275,6 +275,27 @@ def test_an_analysis_over_the_window_is_refused_with_its_price(
     assert conv.calls == [], "a refused analysis calls no model"
 
 
+def test_an_overflow_states_the_total_at_the_widest_interval():
+    """A refusal states how far over the budget the payload is and its total at the widest screenshot interval, beside every way to narrow it."""
+    refusal = str(
+        engine.PayloadOverflow(
+            {
+                "model": "m",
+                "budget_tokens": 100,
+                "turn1": {
+                    "total_tokens": 150,
+                    "widest_interval_tokens": 120,
+                    "context_pct": 75.0,
+                },
+            }
+        )
+    )
+    assert "150 tokens" in refusal and "budget of 100" in refusal
+    assert "120 at the widest screenshot interval" in refusal
+    for lever in ("Narrow the slice set", "widen the screenshot interval", "pieces"):
+        assert lever in refusal
+
+
 def test_a_multi_slice_price_carries_each_slice_standalone(
     monkeypatch, distilled_db, tmp_path
 ):
@@ -829,7 +850,7 @@ def test_engine_rejects_duplicate_slices_in_a_window(
     slice_id = best_slice(conn)
     conv = ScriptedConversation([Response(text=ANSWER)], system_prompt=SYSTEM)
     _wire(monkeypatch, conv)
-    with pytest.raises(ValueError, match="twice|duplicate"):
+    with pytest.raises(ValueError, match="named more than once"):
         _analysis(conn, [slice_id, slice_id], tmp_path / "run")
 
 

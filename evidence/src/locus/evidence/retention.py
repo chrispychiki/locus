@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .chunk import parse_chunk_key, slice_date
 from .db import reclaim
+from .refusal import Refused
 from .speak import beating
 
 CONFIG_FILE = "store/deploy.config.toml"
@@ -31,13 +32,13 @@ def horizon_days(root: Path) -> int:
     """The declared horizon, from the one declaration the store's provision and doctor read (CONFIG_FILE). Validated here because the number decides deletions: anything but a positive whole number of days is refused by name rather than silently floored into one."""
     path = root / CONFIG_FILE
     if not path.exists():
-        raise SystemExit(
+        raise Refused(
             f"no {path}: the retention horizon is declared there and the "
             f"deploy reads the same file — restore it"
         )
     declared = tomllib.loads(path.read_text()).get("retention_days")
     if not isinstance(declared, int) or isinstance(declared, bool) or declared < 1:
-        raise SystemExit(
+        raise Refused(
             f"{path}: retention_days must be a whole number of days, at least "
             f"1, not {declared!r}"
         )
@@ -69,7 +70,7 @@ def expired_key(key: str, cutoff: str) -> bool:
 def _expired_slice(row, cutoff: str) -> bool:
     """Whether a slice's recording is past the horizon, dated exactly as the store dates the objects that carried it: from the id the recorder minted. Every chunk that hydrates carries a well-formed slice id (the decode gate in chunk.py refuses one that does not), so a slice without one is a db no sweep can date — said rather than deleted on a guess."""
     if not row["recorder_slice"]:
-        raise SystemExit(
+        raise Refused(
             f"slice {row['id']} (visitor {row['visitor_id']}) carries no "
             f"recorder slice id, so nothing can date it against the retention "
             f"horizon — every loaded chunk stamps one, so this db did not come "

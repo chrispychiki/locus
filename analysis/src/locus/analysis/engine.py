@@ -64,6 +64,7 @@ import sqlite3
 from dataclasses import asdict
 from pathlib import Path
 
+from locus.evidence.refusal import Refused
 from locus.evidence.render import RenderSession
 from locus.evidence.speak import beating
 
@@ -96,7 +97,7 @@ MAX_REFUSAL_ROUNDS = 2
 MAX_INVALID_ROUNDS = 2
 
 
-class PayloadOverflow(ValueError):
+class PayloadOverflow(Refused):
     """An analysis whose priced turn-1 model-payload does not fit the model's context. Carries the full price report so the caller can whittle from it."""
 
     def __init__(self, price: dict):
@@ -105,10 +106,10 @@ class PayloadOverflow(ValueError):
         super().__init__(
             f"the composed model-payload is {turn1['total_tokens']} tokens "
             f"({turn1['context_pct']}% of {price['model']}'s context) — over "
-            f"the fit budget of {price['budget_tokens']}. Narrow the slice "
-            f"set, widen --screenshot-interval, or name one of an oversized "
-            f"slice's route-boundary pieces; the price report carries the "
-            f"per-slice and per-piece numbers"
+            f"the fit budget of {price['budget_tokens']}, and "
+            f"{turn1['widest_interval_tokens']} at the widest screenshot interval. "
+            f"Narrow the slice set, widen the screenshot interval, or name one of an "
+            f"oversized slice's route-boundary pieces; the price report breaks it down"
         )
 
 
@@ -414,7 +415,7 @@ def _pose(
 
 
 def home_analysis(out_dir: str | Path) -> Path:
-    """The analysis's directory, made empty and refusing to overwrite: its contents are the evidence for a finding, so a rerun makes a new one. Made before anything is decided, so the caller has the address to speak into while the wall and the price run."""
+    """The analysis's directory, made empty and refusing to overwrite: its contents are the evidence for a finding, so a rerun makes a new one. Made before the analysis is priced, so a price refusal is said into the log its caller already holds."""
     out_dir = Path(out_dir)
     if out_dir.exists():
         raise FileExistsError(

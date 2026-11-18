@@ -14,6 +14,7 @@ from _support import (
 from locus.evidence.chunk import slice_date
 from locus.evidence.db import connect
 from locus.evidence.load import LoadStats, load_chunks
+from locus.evidence.refusal import Refused
 from locus.evidence.retention import (
     CONFIG_FILE,
     cutoff_date,
@@ -50,9 +51,9 @@ def test_the_shipped_declaration_is_the_one_both_runtimes_read():
 def test_a_horizon_that_cannot_delete_by_is_refused_by_name(
     tmp_path, declared, complaint
 ):
-    with pytest.raises(SystemExit, match=complaint):
+    with pytest.raises(Refused, match=complaint):
         horizon_days(declare(tmp_path, declared))
-    with pytest.raises(SystemExit, match="restore it"):
+    with pytest.raises(Refused, match="restore it"):
         horizon_days(tmp_path / "elsewhere")
 
 

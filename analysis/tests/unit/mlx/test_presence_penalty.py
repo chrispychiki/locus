@@ -10,6 +10,7 @@ from locus.analysis.mlx.presence_penalty import (
     GeneratedPresencePenalty,
     install_presence_penalty,
 )
+from locus.evidence.refusal import Refused
 from mlx_vlm import sample_utils
 
 VOCAB = 16
@@ -116,6 +117,6 @@ def test_upstreams_factory_call_builds_it_and_each_request_gets_its_own():
 def test_refuses_boot_on_upstream_source_drift(monkeypatch, what):
     monkeypatch.setitem(pp.EXPECTED_SHA256, what, "0" * 64)
     before = sample_utils.make_presence_penalty
-    with pytest.raises(SystemExit, match="upstream drift"):
+    with pytest.raises(Refused, match="upstream drift"):
         install_presence_penalty()
     assert sample_utils.make_presence_penalty is before

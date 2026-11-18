@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from _analysis_support import GEMINI, GEMINI_CLIENT, horizon_at
+from _cli_support import deploy_at
 from _support import (
     FIXTURE,
     read_recording,
@@ -40,7 +41,7 @@ def definition_at(root: Path) -> dict:
 def healthy_surroundings(tmp_path, monkeypatch, store_doctor=STORE_OK):
     """A deployment whose non-db checks pass: bun and the browser are the real ones on this machine, the store check answers from a stand-in doctor.js, credentials are present, and the shipped session definition and a horizon reaching the fixture corpus stand. cwd moves off the repo so no real .env leaks into the checks."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     definition_at(tmp_path)
     horizon_at(tmp_path)
     scripts = tmp_path / "store" / "scripts"

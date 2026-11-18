@@ -14,31 +14,34 @@ import os
 import sys
 import urllib.request
 
+from locus.evidence.refusal import Refused
+
 from .serve import sole_bind
 
-_host, _port = sole_bind()
-SERVER_URL = os.environ.get("LOCUS_MLX_URL", f"http://{_host}:{_port}")
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".heif"}
 
 # The server is local by construction, so no proxy configured in the environment
 # may sit between this probe and it.
 _direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-_loaded_model: str | None = None
+
+def server_url() -> str:
+    override = os.environ.get("LOCUS_MLX_URL")
+    if override:
+        return override
+    host, port = sole_bind()
+    return f"http://{host}:{port}"
 
 
-def loaded_model() -> str:
-    global _loaded_model
-    if _loaded_model is None:
-        with _direct.open(f"{SERVER_URL}/health", timeout=5) as response:
-            model = json.loads(response.read()).get("loaded_model")
-        if not model:
-            raise RuntimeError(
-                "server is up but reports no loaded model — boot it via "
-                "locus-mlx-serve, which preloads the variant's repo"
-            )
-        _loaded_model = model
-    return _loaded_model
+def loaded_model(server: str) -> str:
+    with _direct.open(f"{server}/health", timeout=5) as response:
+        model = json.loads(response.read()).get("loaded_model")
+    if not model:
+        raise RuntimeError(
+            "server is up but reports no loaded model — boot it via "
+            "locus-mlx-serve, which preloads the variant's repo"
+        )
+    return model
 
 
 def image_paths(text: str) -> list[str]:
@@ -58,6 +61,14 @@ def _load_schema(arg: str) -> dict:
 
 
 def main() -> None:
+    """The probe's entry point: a refusal from anywhere below ends it with its message as the exit message."""
+    try:
+        _probe()
+    except Refused as refusal:
+        raise SystemExit(str(refusal)) from None
+
+
+def _probe() -> None:
     import openai
 
     parser = argparse.ArgumentParser(
@@ -87,6 +98,7 @@ def main() -> None:
         help="Print the whole response body (usage, timings) instead of the reply",
     )
     args = parser.parse_args()
+    server = server_url()
 
     content: list = [
         {"type": "image_url", "image_url": {"url": os.path.abspath(path)}}
@@ -94,7 +106,7 @@ def main() -> None:
     ]
     content.append({"type": "text", "text": args.prompt})
     params: dict = {
-        "model": loaded_model(),
+        "model": loaded_model(server),
         "messages": [
             {"role": "system", "content": args.system},
             {"role": "user", "content": content},
@@ -110,7 +122,7 @@ def main() -> None:
         }
 
     client = openai.OpenAI(
-        base_url=f"{SERVER_URL}/v1",
+        base_url=f"{server}/v1",
         api_key="local",
         http_client=openai.DefaultHttpxClient(trust_env=False),
     )
@@ -118,7 +130,7 @@ def main() -> None:
         raw = client.chat.completions.with_raw_response.create(**params)
     except openai.APIConnectionError:
         print(
-            f"No server at {SERVER_URL} — boot it with locus-mlx-serve.",
+            f"No server at {server} — boot it with locus-mlx-serve.",
             file=sys.stderr,
         )
         sys.exit(1)

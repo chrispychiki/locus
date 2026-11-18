@@ -6,6 +6,7 @@ import pytest
 from _cli_support import (
     artifact,
     data_home,
+    deploy_at,
     inline_echo,
     local_default_card,  # noqa: F401 — autouse fixture, registered by import
     offline_count,  # noqa: F401 — autouse fixture, registered by import
@@ -13,11 +14,12 @@ from _cli_support import (
     shipped_definition,  # noqa: F401 — autouse fixture, registered by import
 )
 from locus.evidence.db import connect
+from locus.evidence.refusal import Refused
 
 
 def test_logs_minted_in_one_instant_never_collide(tmp_path, monkeypatch):
     """The clock names a log, so the instant several agents share is where a name must not repeat."""
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     instant = datetime(2026, 7, 25, 9, 8, 27, tzinfo=UTC)
     monkeypatch.setattr(
         "locus.evidence.speak.datetime",
@@ -33,7 +35,7 @@ def test_logs_minted_in_one_instant_never_collide(tmp_path, monkeypatch):
 
 def test_log_history_is_bounded_in_bytes(tmp_path, monkeypatch):
     """Logs are dropped oldest-first once a verb's history passes the disk budget."""
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     monkeypatch.setattr("locus.evidence.speak.OUTPUT_HISTORY_BYTES", 4096)
 
     heavy = [output("ls", {"rows": "x" * 3000}) for _ in range(4)]
@@ -56,7 +58,7 @@ def test_trim_never_drops_a_log_a_run_is_still_speaking_into(tmp_path, monkeypat
     """A run holds its log locked while it speaks; a concurrent run's trim must leave that log alone however far past the budget it sits."""
     import fcntl
 
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     monkeypatch.setattr("locus.evidence.speak.OUTPUT_HISTORY_BYTES", 4096)
 
     speaking = output("ls", {"rows": "x" * 9000})
@@ -78,7 +80,7 @@ def test_trim_never_drops_a_log_a_run_is_still_speaking_into(tmp_path, monkeypat
 
 def test_trim_survives_a_log_a_concurrent_run_already_dropped(tmp_path, monkeypatch):
     """Two readers trim the same verb's history at once, so a log listed here can be gone before this run weighs it."""
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     monkeypatch.setattr("locus.evidence.speak.OUTPUT_HISTORY_BYTES", 4096)
 
     older = [output("ls", {"rows": "x" * 3000}) for _ in range(3)]
@@ -103,7 +105,7 @@ def test_a_small_say_echoes_inline_and_a_large_one_stays_behind_the_address(
     """The echo is all or nothing on a byte budget: a small run's whole say rides stdout after the address, a large one leaves the address as the whole handoff, and the file is identical either way."""
     from locus.evidence.speak import ECHO_BYTES
 
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     small = output("ae", {"n": 1})
     said = capsys.readouterr().out
@@ -139,7 +141,7 @@ def test_utc_ms_reads_iso_as_utc_and_refuses_epoch_seconds():
     assert _utc_ms("2026-07-11T22:17:55") == 1783808275000
     assert _utc_ms("2026-07-11T22:17:55+00:00") == 1783808275000
     assert _utc_ms("1783808275000") == 1783808275000
-    with pytest.raises(SystemExit, match="epoch"):
+    with pytest.raises(Refused, match="epoch"):
         _utc_ms("1783808275")
 
 
@@ -167,7 +169,7 @@ def test_browse_open_passes_urls_and_pages_through_untouched(
     # the fragment a citation rides in survives the pass-through.
     from locus.analysis.cli import _resolve_open
 
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     assert _resolve_open(["open", "https://x.test/a"]) == [
         "open",
         "https://x.test/a",
@@ -193,7 +195,7 @@ def test_browse_open_takes_a_slice_set_quoted_into_one_word(
     from locus.evidence.hydrate import hydrate
     from locus.evidence.slices import materialize_slices
 
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     conn = connect(str(data_home(tmp_path) / "events.db"))
     tab_a, tab_b = "00000000001000-taba", "00000000002000-tabb"
     hydrate(
@@ -238,7 +240,7 @@ def test_browse_open_mounts_concurrent_tabs_on_separate_players(
     from locus.evidence.hydrate import hydrate
     from locus.evidence.slices import materialize_slices
 
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     conn = connect(str(data_home(tmp_path) / "events.db"))
     tab_a, tab_b = "00000000001000-taba", "00000000002000-tabb"
     hydrate(
@@ -275,7 +277,7 @@ def test_browse_open_groups_a_multi_visitor_set_one_mount_per_visitor(
     from locus.evidence.hydrate import hydrate
     from locus.evidence.slices import materialize_slices
 
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     conn = connect(str(data_home(tmp_path) / "events.db"))
     for visitor, t0 in (("v1", 1000), ("v2", 60_000)):
         hydrate(
@@ -324,17 +326,17 @@ def test_a_run_told_to_stop_leaves_a_last_word(capsys, tmp_path):
 
 def test_a_local_price_refuses_a_card_without_a_base_url(monkeypatch):
     """A local card that declares no endpoint has no server to ask; the price says which card and what it lacks instead of dying on a missing key."""
-    from locus.analysis.cli import _local_server
+    from locus.analysis.analyses import Refused, _local_server
 
     cards = {"local": {"conversation": "openai-compatible", "model": "m"}}
     monkeypatch.setattr("locus.analysis.model.cards._cards", lambda: cards)
-    with pytest.raises(SystemExit, match="card 'local' declares no base_url"):
+    with pytest.raises(Refused, match="card 'local' declares no base_url"):
         _local_server("local")
 
 
 def test_a_local_price_states_the_servers_admission(monkeypatch):
-    """A local card's price report says how many requests its server has running and waiting, or that no server answers; a paid card's says neither."""
-    from locus.analysis.cli import _local_server
+    """A local card's price report says how many requests its server has running and waiting when it serves the card's model, what it serves instead when it serves another, or that no server answers; a paid card's says none of it."""
+    from locus.analysis.analyses import _local_server
     from locus.analysis.model import openai_compat
 
     cards = {
@@ -346,19 +348,31 @@ def test_a_local_price_states_the_servers_admission(monkeypatch):
         "paid": {"conversation": "gemini", "model": "g"},
     }
     monkeypatch.setattr("locus.analysis.model.cards._cards", lambda: cards)
-    monkeypatch.setattr(
-        openai_compat, "server_admission", lambda base_url: {"running": 1, "waiting": 3}
-    )
 
+    def serving(model):
+        health = {"loaded_model": model, "admission": {"running": 1, "waiting": 3}}
+        monkeypatch.setattr(openai_compat, "server_health", lambda base_url: health)
+
+    serving("m")
     assert _local_server("paid") is None
 
     server = _local_server("local")
-    assert server["admission"] == {"running": 1, "waiting": 3}
+    assert server["ready"] and server["admission"] == {"running": 1, "waiting": 3}
     assert server["line"] == (
         "; the server has 1 running, 3 waiting, served one at a time"
     )
 
-    monkeypatch.setattr(openai_compat, "server_admission", lambda base_url: None)
-    assert _local_server("local")["line"] == (
-        "; no server answers at http://h/v1 — a run would wait for one"
+    serving("other")
+    server = _local_server("local")
+    assert not server["ready"]
+    assert server["line"] == (
+        "; the server at http://h/v1 serves other, not this card's m — a run needs "
+        "this card's server"
+    )
+
+    monkeypatch.setattr(openai_compat, "server_health", lambda base_url: None)
+    server = _local_server("local")
+    assert not server["ready"]
+    assert server["line"] == (
+        "; no server answers at http://h/v1 — a run needs one serving"
     )

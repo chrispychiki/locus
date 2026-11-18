@@ -6,6 +6,7 @@ import urllib.error
 
 import pytest
 from locus.evidence import analytics_engine as ae
+from locus.evidence.refusal import Refused
 
 
 class FakeResponse:
@@ -47,11 +48,11 @@ def test_ae_query_posts_the_sql_to_the_deployment_account(monkeypatch):
 def test_ae_query_fails_loud_without_token_or_account(monkeypatch):
     monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct1")
-    with pytest.raises(SystemExit, match="CLOUDFLARE_API_TOKEN"):
+    with pytest.raises(Refused, match="CLOUDFLARE_API_TOKEN"):
         ae.ae_query("SELECT 1")
 
     monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
-    with pytest.raises(SystemExit, match="CLOUDFLARE_ACCOUNT_ID is not set"):
+    with pytest.raises(Refused, match="CLOUDFLARE_ACCOUNT_ID is not set"):
         ae.ae_query("SELECT 1")
 
 
@@ -65,7 +66,7 @@ def test_ae_query_surfaces_http_errors_with_the_body(monkeypatch):
         )
 
     monkeypatch.setattr(ae.urllib.request, "urlopen", fake_urlopen)
-    with pytest.raises(SystemExit, match="400.*syntax error"):
+    with pytest.raises(Refused, match="400.*syntax error"):
         ae.ae_query("SELECT nonsense")
 
 
@@ -84,7 +85,7 @@ def test_ae_query_403_names_the_missing_scope(monkeypatch):
         )
 
     monkeypatch.setattr(ae.urllib.request, "urlopen", fake_urlopen)
-    with pytest.raises(SystemExit) as caught:
+    with pytest.raises(Refused) as caught:
         ae.ae_query("SELECT 1")
     assert "Account Analytics: Read" in str(caught.value)
 

@@ -10,6 +10,7 @@ from locus.evidence.analytics_engine import TELEMETRY_SCHEMA, telemetry_schema
 from locus.evidence.clock import utc_stamp
 from locus.evidence.deployment import ae_dataset as _ae_dataset
 from locus.evidence.deployment import deployment_root
+from locus.evidence.refusal import Refused
 
 # What a zero cannot say for itself, at the end of the zero diagnosis: the two live
 # readings a fresh latest-row figure cannot rule out.
@@ -25,14 +26,14 @@ def _utc_ms(value: str) -> int:
     """A UTC instant as epoch ms: bare digits pass through as ms (13 digits — epoch seconds would silently read as 1970, so they are refused); anything else parses as ISO (date or datetime), naive values read as UTC."""
     if value.isdigit():
         if len(value) < 13:
-            raise SystemExit(
+            raise Refused(
                 f"{value!r} is too short for epoch milliseconds — pass ms (13 digits) or an ISO date/datetime"
             )
         return int(value)
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
-        raise SystemExit(f"{value!r} is not an ISO date/datetime or epoch milliseconds")
+        raise Refused(f"{value!r} is not an ISO date/datetime or epoch milliseconds")
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return int(parsed.timestamp() * 1000)

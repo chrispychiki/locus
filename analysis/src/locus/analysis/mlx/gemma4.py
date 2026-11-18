@@ -15,6 +15,7 @@ import logging
 import threading
 
 import numpy as np
+from locus.evidence.refusal import Refused
 
 from .patching import expect_source, refuse
 from .vision_chunking import image_groups
@@ -519,7 +520,7 @@ def _replace_once(
 
 
 def canonical_template() -> str:
-    """Google's canonical Gemma 4 chat template at the pinned revision, fetched once into the Hugging Face cache, with the two repairs, and a tool reply's parts rendered in the order sent; content that does not hash to the pin refuses. A fetch that fails exits with its cause, in the server and in pricing alike: the server loads the processor inside upstream's model load, whose `except Exception` would otherwise answer the failure as a failed request."""
+    """Google's canonical Gemma 4 chat template at the pinned revision, fetched once into the Hugging Face cache, with the two repairs, and a tool reply's parts rendered in the order sent; a fetch that fails, or content that does not hash to the pin, refuses."""
     import hashlib
     from pathlib import Path
 
@@ -537,7 +538,7 @@ def canonical_template() -> str:
             )
         ).read_text()
     except Exception as error:
-        raise SystemExit(
+        raise Refused(
             f"canonical template: fetching {source} failed ({type(error).__name__}: {error}). "
             "Every gemma4 processor renders with it, so neither the server nor pricing runs a "
             "Gemma 4 card without it; "
@@ -573,7 +574,9 @@ def canonical_template() -> str:
 
 
 def install_processor_contract() -> None:
-    """Have every gemma4 processor encode an image at encoded_size and render with canonical_template's template; on drift, refuse to boot (patching.py)."""
+    """Have every gemma4 processor encode an image at encoded_size and render with canonical_template's template; on drift, refuse to boot (patching.py).
+
+    The template is fetched and checked here, before any processor loads, because upstream loads a gemma4 processor through its own AutoProcessor hook (mlx_vlm/models/base.py install_auto_processor_patch), which answers any exception from the processor's from_pretrained by falling back to transformers' own processor: a refusal raised there would never reach the caller."""
     from mlx_vlm.models.gemma4 import processing_gemma4
 
     owes = (
@@ -609,14 +612,26 @@ def install_processor_contract() -> None:
         ),
     ):
         expect_source("gemma4 processor", what, fn, sha, owes)
+    template = canonical_template()
 
     image_processor.aspect_ratio_preserving_resize = aspect_ratio_preserving_resize
     load = processor.from_pretrained.__func__
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
-        loaded = load(cls, pretrained_model_name_or_path, **kwargs)
-        template = canonical_template()
+        # The processor builds an audio feature extractor whose mel filter bank, at the
+        # checkpoint's settings, has empty filters, and transformers warns about it on every
+        # load. Nothing here sends audio, so the warning is silenced.
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="At least one mel filter has all zero values",
+                category=UserWarning,
+                module="transformers.audio_utils",
+            )
+            loaded = load(cls, pretrained_model_name_or_path, **kwargs)
         loaded.tokenizer.chat_template = template
         loaded.chat_template = template
         return loaded

@@ -11,6 +11,7 @@ import urllib.request
 
 from .cloudflare import CF_API, account_and_token
 from .deployment import deployment_root
+from .refusal import Refused
 
 # The row layout's one declaration — the file the worker writes rows by; deployment-root relative.
 TELEMETRY_SCHEMA = "store/src/telemetry-schema.json"
@@ -37,4 +38,4 @@ def ae_query(sql: str) -> dict:
         )
         if error.code == 403:
             message += "\nthe token (store/.env) must carry Account Analytics: Read"
-        raise SystemExit(message)
+        raise Refused(message)

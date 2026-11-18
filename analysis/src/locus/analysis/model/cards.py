@@ -151,7 +151,7 @@ def default_card() -> str:
         raise ValueError(
             f"no card declares `default = true` in {cards_dir()} — mark "
             f"exactly one of {sorted(cards)} as the default, or name a model "
-            f"per invocation with --model"
+            f"per analysis (`--model`, or price's `model`)"
         )
     return marked[0]
 

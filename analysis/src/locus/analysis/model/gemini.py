@@ -12,11 +12,13 @@ Image cost is per-part media resolution, flat within a tier whatever the pixels 
 import hashlib
 import logging
 import sqlite3
-import sys
 import time
 import typing
 from pathlib import Path
 from typing import Any
+
+from locus.evidence.refusal import Refused
+from locus.evidence.speak import carried, say
 
 from .cards import max_output_tokens, model_id, pricing, thinking_levels
 from .protocol import Conversation, DryRun, Response, UnusableReply, json_schema_of
@@ -95,7 +97,7 @@ def _client(**kwargs):
         return genai.Client(**kwargs)
     except Exception as error:
         if "api key" in str(error).lower():
-            raise RuntimeError(
+            raise Refused(
                 "a Gemini model needs a GOOGLE_API_KEY and none is set. Put it in "
                 "store/.env beside the Cloudflare token — Locus self-serves "
                 "it from there, so it never passes through the agent — or analyze "
@@ -106,21 +108,21 @@ def _client(**kwargs):
         raise
 
 
-class _WhereverStderrIs(logging.Handler):
-    """A handler that finds stderr when it writes. It is installed once per process while where stderr goes is decided per run, so one holding the stream it was built on would write into the first run's stream for the life of the process, closed or not."""
+class _SaidIntoTheRun(logging.Handler):
+    """Says each record into the run it is logged in (speak.say). It is installed once per process, so it cannot hold any one run's stream."""
 
     _locus_retry_narration = True
 
     def emit(self, record) -> None:
-        print(self.format(record), file=sys.stderr, flush=True)
+        say(self.format(record))
 
 
 def _narrate_retries() -> None:
-    """Route the SDK's retry waits to stderr. The client absorbs transient pushback (429s, timeouts) with exponential backoff that can quietly stretch to minutes, and tenacity announces each wait only on the SDK's own logger — unhandled, that stretch reads as a hang to whoever is watching the call. A stderr line per wait makes the backoff visible as the polite retrying it is; terminal failures still raise and speak for themselves. Idempotent, so every conversation can assert it."""
+    """Say the SDK's retry waits into the run. The client absorbs transient pushback (429s, timeouts) with exponential backoff that can quietly stretch to minutes, and tenacity announces each wait only on the SDK's own logger — unhandled, that stretch reads as a hang to whoever is watching the call. A line per wait makes the backoff visible as the polite retrying it is; terminal failures still raise and speak for themselves. Idempotent, so every conversation can assert it."""
     logger = logging.getLogger("google_genai._api_client")
     if any(getattr(h, "_locus_retry_narration", False) for h in logger.handlers):
         return
-    handler = _WhereverStderrIs()
+    handler = _SaidIntoTheRun()
     handler.setLevel(logging.INFO)
     logger.addHandler(handler)
     if logger.getEffectiveLevel() > logging.INFO:
@@ -163,7 +165,9 @@ def count_texts(model: str, payloads: list[list[str]]) -> list[int]:
     if not payloads:
         return []
     with ThreadPoolExecutor(max_workers=min(COUNT_CONCURRENCY, len(payloads))) as pool:
-        return list(pool.map(lambda texts: count_text_tokens(model, texts), payloads))
+        return list(
+            pool.map(carried(lambda texts: count_text_tokens(model, texts)), payloads)
+        )
 
 
 _CACHE_SCHEMA = """
@@ -192,7 +196,7 @@ def _key_fingerprint(client) -> str:
 
 
 class UploadCache:
-    """Uploaded-file rows scoped to one API key's fingerprint. A Files API file belongs to the project of the key that uploaded it, so a row is only ever a hit for the key that made it: reads, the storage accounting, and reclaim candidates all scope to `key_fp`, while time-based expiry is global — an expired row is dead under every key. A cache file predating key scoping is rebuilt empty, said aloud on stderr: its rows name no owner, and re-uploading is free."""
+    """Uploaded-file rows scoped to one API key's fingerprint. A Files API file belongs to the project of the key that uploaded it, so a row is only ever a hit for the key that made it: reads, the storage accounting, and reclaim candidates all scope to `key_fp`, while time-based expiry is global — an expired row is dead under every key. A cache file predating key scoping is rebuilt empty, and says so (speak.say): its rows name no owner, and re-uploading is free."""
 
     def __init__(self, path: str | Path, key_fingerprint: str):
         self.path = str(path)
@@ -204,11 +208,10 @@ class UploadCache:
             }
             if columns and "key_fp" not in columns:
                 conn.execute("DROP TABLE uploads")
-                print(
+                say(
                     f"upload cache {self.path} predates key-scoped rows and names no "
                     f"owner for them — rebuilt empty; anything still needed re-uploads "
-                    f"(free)",
-                    file=sys.stderr,
+                    f"(free)"
                 )
             conn.executescript(_CACHE_SCHEMA)
 
@@ -498,7 +501,7 @@ class GeminiConversation(Conversation):
         failures = []
         with ThreadPoolExecutor(max_workers=UPLOAD_CONCURRENCY) as pool:
             futures = {
-                pool.submit(self._wire_upload, filepath): (hash_, filepath)
+                pool.submit(carried(self._wire_upload), filepath): (hash_, filepath)
                 for hash_, filepath in misses.items()
             }
             for future in as_completed(futures):

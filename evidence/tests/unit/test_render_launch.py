@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import playwright
 import pytest
+from locus.evidence.refusal import Refused
 from locus.evidence.render import SANDBOX_FAILED, launch_chromium
 from playwright.sync_api import Error
 
@@ -18,7 +19,7 @@ def _playwright_failing_with(message):
 
 
 def test_a_machine_that_cannot_sandbox_chromium_is_told_what_the_sandbox_needs():
-    with pytest.raises(RuntimeError, match="user namespaces") as refusal:
+    with pytest.raises(Refused, match="user namespaces") as refusal:
         launch_chromium(
             _playwright_failing_with(f"BrowserType.launch: {SANDBOX_FAILED}\n====")
         )

@@ -25,7 +25,7 @@ The terms this system speaks precisely, defined once. The operator won't necessa
 
 ## Driving it
 
-The `locus` CLI is your one interface across the whole deployment — reading the store, replaying and analyzing sessions, and querying its observability telemetry. `setup` installs it on your PATH. Ask `locus --help` for the commands and `locus <command> --help` for flags; never guess a verb or option, because the CLI is the only authoritative list of what exists.
+The `locus` CLI is your interface across the whole deployment — reading the store, replaying and analyzing sessions, and querying its observability telemetry; work over several analyses is a Python script over `locus.analysis.analyses`, the same analysis run as a library. `setup` installs it on your PATH. Ask `locus --help` for the commands and `locus <command> --help` for flags; never guess a verb or option, because the CLI is the only authoritative list of its commands.
 
 Depth lives beside the code, in the package READMEs: `recorder/` is capture in the visitor's browser, `store/` the ingest worker and its deploy, `evidence/` the local db and replay, `analysis/` the model layer and the CLI's home. Read the one for the layer you're working in. A term is the same word at every layer — skill, README, docstring, identifier — so when one is unclear, follow it down: grep it, and the layer below defines it.
 

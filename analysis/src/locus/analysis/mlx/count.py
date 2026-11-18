@@ -7,7 +7,10 @@ The steps follow upstream's chat handler, load and preprocessing, and the shortc
 
 import functools
 import os
+import threading
 from contextlib import contextmanager
+
+from locus.evidence.refusal import Refused
 
 from . import require_extra
 from .patching import expect_source, refuse
@@ -193,9 +196,12 @@ def _slug(model: str) -> str:
     )
 
 
+_one_count = threading.RLock()
+
+
 @contextmanager
 def _serving(model: str):
-    """Upstream run under the environment the bundled server serves `model` under (serve.serving_env): every setting upstream reads from the environment, its runtime config included, is the server's for the duration — a count-affecting variable the serving env leaves out is cleared, as the server will not boot with one (COUNT_ENV) — and this process's own is back after."""
+    """Upstream run under the environment the bundled server serves `model` under (serve.serving_env): every setting upstream reads from the environment, its runtime config included, is the server's for the duration — a count-affecting variable the serving env leaves out is cleared, as the server will not boot with one (COUNT_ENV) — and this process's own is back after. The environment and the runtime config are the whole process's, so analyses counting at once on several threads count one at a time."""
     from mlx_vlm.server import runtime_config
     from mlx_vlm.server.runtime import runtime
 
@@ -203,21 +209,22 @@ def _serving(model: str):
 
     env = serving_env(_slug(model))
     cleared = [key for key in COUNT_ENV if key not in env]
-    before = {key: os.environ.get(key) for key in [*env, *cleared]}
-    config = runtime.config
-    for key in cleared:
-        os.environ.pop(key, None)
-    os.environ.update(env)
-    runtime.config = runtime_config.RuntimeConfig.from_env()
-    try:
-        yield
-    finally:
-        runtime.config = config
-        for key, value in before.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    with _one_count:
+        before = {key: os.environ.get(key) for key in [*env, *cleared]}
+        config = runtime.config
+        for key in cleared:
+            os.environ.pop(key, None)
+        os.environ.update(env)
+        runtime.config = runtime_config.RuntimeConfig.from_env()
+        try:
+            yield
+        finally:
+            runtime.config = config
+            for key, value in before.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 def _local_files(model: str):
@@ -237,7 +244,7 @@ def _local_files(model: str):
             )
         )
     except LocalEntryNotFoundError:
-        raise RuntimeError(
+        raise Refused(
             f"{model} is not in this machine's Hugging Face cache, and counting "
             f"reads only what is already here — boot the bundled server on its card "
             f"once (analysis/scripts/start-server.sh <card>), which downloads it, "

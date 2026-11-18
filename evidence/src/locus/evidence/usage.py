@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 
 from .cloudflare import CF_API, account_and_token
+from .refusal import Refused
 
 
 def usage_query(query: str):
@@ -27,12 +28,12 @@ def usage_query(query: str):
         with urllib.request.urlopen(request, timeout=60) as response:
             payload = json.loads(response.read())
     except urllib.error.HTTPError as error:
-        raise SystemExit(
+        raise Refused(
             f"usage query failed ({error.code}): {error.read().decode(errors='replace')}"
         )
     if payload.get("errors"):
         message = json.dumps(payload["errors"], indent=2)
         if "auth" in message.lower():
             message += "\nthe token (store/.env) must carry Account Analytics: Read"
-        raise SystemExit(f"usage query failed: {message}")
+        raise Refused(f"usage query failed: {message}")
     return payload.get("data")

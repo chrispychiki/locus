@@ -5,6 +5,8 @@ Its runtime dependencies are Apple-silicon-only and ride the `mlx` optional extr
 
 import importlib
 
+from locus.evidence.refusal import Refused
+
 EXTRA_HINT = (
     "install it with `uv sync --extra mlx` (macOS on Apple silicon only — "
     "the extra's dependencies are all sys_platform == 'darwin')"
@@ -17,6 +19,6 @@ def require_extra(*modules: str) -> None:
         try:
             importlib.import_module(name)
         except ImportError as exc:
-            raise SystemExit(
+            raise Refused(
                 f"the local mlx server needs {name!r}, which is not installed — {EXTRA_HINT}"
             ) from exc

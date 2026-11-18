@@ -23,6 +23,7 @@ from typing import Self
 from PIL import Image
 
 from .assets import rrweb_constants_js, vendored
+from .refusal import Refused
 from .rrweb_constants import EventType, IncrementalSource, MouseInteractions
 from .slices import covering_pair, discard_reason, slice_events, viewport_at
 
@@ -58,7 +59,7 @@ def launch_chromium(playwright):
     except Error as error:
         if SANDBOX_FAILED not in str(error):
             raise
-        raise RuntimeError(
+        raise Refused(
             "Chromium could not start its sandbox on this machine, and a replay is not "
             "rendered without one: it loads images and fonts from the live web, out of a "
             "recording the store accepts from anyone. Chromium's sandbox needs two things "

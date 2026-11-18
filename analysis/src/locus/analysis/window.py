@@ -45,13 +45,8 @@ def slice_table(
     """The window's slice table: each named slice labeled S1..Sn in time order (start, then end, then recorder id — fully data-determined, so the caller's argument order never changes a label). Every consumer of the window builds the table through here — composition, pricing, the engine, the render service — so one slice set always means one table. Every wall on what a window may name fires here: an unknown or non-replayable slice, a named slice contributing no in-bounds events, and one whose in-bounds events all fall in its lead, ahead of the covering snapshot — such a window could hold no screenshot of that slice at all."""
     if not slice_ids:
         raise ValueError("a window names at least one slice")
-    if len(set(slice_ids)) != len(slice_ids):
-        raise ValueError(
-            f"a window lists each slice once; got duplicates in {slice_ids} "
-            f"(a repeated slice would silently double its events in the stream)"
-        )
     entries = []
-    for slice_id in slice_ids:
+    for k, slice_id in enumerate(slice_ids):
         row = conn.execute(
             "SELECT recorder_slice, visitor_id, snippet, status FROM slices WHERE id = ?",
             (slice_id,),
@@ -64,9 +59,15 @@ def slice_table(
                     f"slice {slice_id} has events but no slices row — slices were never materialized; run `locus doctor`"
                 )
             raise ValueError(f"unknown slice {slice_id}")
+        name = row["recorder_slice"]
+        if slice_id in slice_ids[:k]:
+            raise ValueError(
+                f"a window lists each slice once; {name} is named more than once "
+                f"(a repeated slice would silently double its events in the stream)"
+            )
         if row["status"] != "replayable":
             raise ValueError(
-                f"slice {slice_id} is not replayable ({row['status']}) — only replayable slices can be analyzed"
+                f"slice {name} is not replayable ({row['status']}) — only replayable slices can be analyzed"
             )
         clauses, params = ["slice_id = ?"], [slice_id]
         if window_start is not None:
@@ -81,13 +82,13 @@ def slice_table(
         ).fetchone()
         if bounds["lo"] is None:
             raise ValueError(
-                f"window [{window_start}, {window_end}) holds no events from slice {slice_id}"
+                f"window [{window_start}, {window_end}) holds no events from slice {name}"
             )
         snapshot = covering_snapshot_ts(conn, slice_id)
         if snapshot > bounds["hi"]:
             raise ValueError(
                 f"window [{window_start}, {window_end}) ends before slice "
-                f"{slice_id}'s covering snapshot at {snapshot} — it holds only "
+                f"{name}'s covering snapshot at {snapshot} — it holds only "
                 f"the slice's lead, which has no recorded DOM, so no screenshot in "
                 f"it could show anything"
             )

@@ -13,20 +13,18 @@ A run that ends clean with a small say repeats the whole of it inline, so the ho
 
 import argparse
 import json
-import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from locus.evidence.clock import utc_stamp
 from locus.evidence.db import connect
+from locus.evidence.deployment import ae_dataset as _ae_dataset
 from locus.evidence.deployment import (
-    DATA_DIR,
     definitions,
     deployment_root,
     export_declared,
 )
-from locus.evidence.deployment import ae_dataset as _ae_dataset
 from locus.evidence.deployment import store as _store
 from locus.evidence.derive import (
     derivations_stale,
@@ -34,18 +32,13 @@ from locus.evidence.derive import (
     installed_vintages,
     stale_stage,
 )
+from locus.evidence.refusal import Refused
 from locus.evidence.retention import horizon_cutoff
-from locus.evidence.speak import speaking, speaking_into, started
+from locus.evidence.speak import speaking
 
 from .ae import TELEMETRY_SCHEMA
+from .resolve import data_root, derived_root, events_db, slice_row
 from .select_screenshots import SCREENSHOT_INTERVAL_MS
-
-DB_NAME = "events.db"
-
-
-def _data_root() -> Path:
-    """The deployment's `data/` (deployment.py owns the name): the db and every family beside it."""
-    return deployment_root() / DATA_DIR
 
 
 def _definition() -> dict:
@@ -64,47 +57,12 @@ def _expire(conn, db: str) -> dict:
     from locus.evidence.retention import expire
 
     with derivation_lock(db):
-        return expire(conn, _cutoff(), _definition(), _derived_root(db) / "pages")
-
-
-def _resolve_db(*, required=True, create=False) -> str | None:
-    """The one events.db, pinned: it lives in the deployment's `data/` and nowhere else, and there is no override. load creates it there; the read commands fail loud when it does not exist yet."""
-    path = _data_root() / DB_NAME
-    if path.exists() or create:
-        if create:
-            path.parent.mkdir(parents=True, exist_ok=True)
-        return str(path)
-    if required:
-        raise SystemExit(
-            f"no {DB_NAME} at {path} — run `locus load <prefix>` first; it creates the db"
-        )
-    return None
-
-
-def _derived_root(db_path: str) -> Path:
-    """Where the derived families live: plainly beside the db — `analyses/` and `pages/` as its siblings, never inside a wrapper named after the db file."""
-    return Path(db_path).resolve().parent
-
-
-def _subject(rows) -> str:
-    """A slice set's subject: the visitor and which of their slices — the first slice's disambiguator, `_plusN` for the rest. The visitor id rides whole: any id a surface emits pastes into an AE equality or an R2 filter as-is, so no surface ever teaches an abbreviated one."""
-    first = rows[0]
-    slice_part = first["recorder_slice"].rpartition("-")[2] or first["recorder_slice"]
-    subject = f"{first['visitor_id']}-{slice_part}"
-    if len(rows) > 1:
-        subject += f"_plus{len(rows) - 1}"
-    return subject
-
-
-def _analysis_dir(db: str, rows) -> Path:
-    """An analysis's identity is occasion + subject: the UTC moment it ran (first, so the family sorts chronologically), then what it analyzed. Two analyses over the same subject are different artifacts by design; a same-second collision fails loud downstream (analysis dirs are never overwritten), never suffixes silently."""
-    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
-    return _derived_root(db) / "analyses" / f"{stamp}_{_subject(rows)}"
+        return expire(conn, _cutoff(), _definition(), derived_root(db) / "pages")
 
 
 def _speaking(verb: str):
     """This run speaking into its own log in `outputs/` beside the db (speak.py owns the discipline)."""
-    return speaking(_data_root() / "outputs", verb)
+    return speaking(data_root() / "outputs", verb)
 
 
 def _result(payload: dict) -> None:
@@ -112,106 +70,16 @@ def _result(payload: dict) -> None:
     print(json.dumps(payload))
 
 
-def _local_server(model: str) -> dict | None:
-    """A local card's price report also says how many requests its server has running and waiting, or that none answers. A paid card has no server."""
-    from .model.cards import OPENAI_COMPATIBLE, conversation, declared_card
-    from .model.openai_compat import server_admission
-
-    if conversation(model) != OPENAI_COMPATIBLE:
-        return None
-    base_url = declared_card(model).get("base_url")
-    if not base_url:
-        raise SystemExit(
-            f"card '{model}' declares no base_url — the OpenAI-compatible endpoint "
-            "the local backend dials; declare it in the card's file under config/cards/"
-        )
-    admission = server_admission(base_url)
-    if admission is None:
-        line = f"; no server answers at {base_url} — a run would wait for one"
-    else:
-        line = (
-            f"; the server has {admission['running']} running, "
-            f"{admission['waiting']} waiting, served one at a time"
-        )
-    return {"base_url": base_url, "admission": admission, "line": line}
-
-
 def _main_opens(args) -> bool:
     """Whether main opens this run's log under outputs/. It does not for `browse`, which writes none, nor for an analysis run, which speaks into the directory it makes."""
     return not (args.fn is _browse or (args.fn is _analyze and args.run))
-
-
-def _resolve(conn, recorder_slice: str, visitor: str | None = None) -> sqlite3.Row:
-    """The agent-facing slice name → its row. A name may carry its visitor as `<visitor>/<slice>` — the qualified address the collision refusal prints; `visitor` scopes the lookup the same way for callers that carry a recorded visitor (browse open reading a window.json). The integer primary key is a private rowid that exists only inside this process."""
-    if visitor is None and "/" in recorder_slice:
-        visitor, _, recorder_slice = recorder_slice.rpartition("/")
-    clauses, params = ["recorder_slice = ?"], [recorder_slice]
-    if visitor:
-        clauses.append("visitor_id LIKE ?")
-        params.append(visitor + "%")
-    rows = conn.execute(
-        f"SELECT * FROM slices WHERE {' AND '.join(clauses)}", params
-    ).fetchall()
-    if not rows:
-        scope = f" for visitor {visitor}" if visitor else ""
-        hint = (
-            " — slices are addressed by recorder slice id "
-            "(slices.recorder_slice); the integer primary key is a "
-            "private rowid"
-            if recorder_slice.isdigit()
-            else ""
-        )
-        raise SystemExit(f"no slice {recorder_slice}{scope}{hint}")
-    if len(rows) > 1:
-        addresses = " or ".join(f"{row['visitor_id']}/{recorder_slice}" for row in rows)
-        raise SystemExit(
-            f"slice id {recorder_slice} appears under visitors "
-            f"{[row['visitor_id'] for row in rows]} — a slice id is its open "
-            f"millisecond plus a random 4-character draw, so two visitors "
-            f"can legally coincide on one id, and a bare id cannot say "
-            f"which is meant; address it as {addresses}"
-        )
-    return rows[0]
-
-
-def _site_contexts(conn, slice_ids: list[int]) -> dict[str, str]:
-    """Every site's business frame for the window, resolved by convention — data/context/<snippet>.md for each snippet the slice set spans, so nothing is threaded per call. The frame is what only the operator can state (what the site is for, what a good and a bad session mean); the evidence already testifies pages and flows. A window may span sites, but no site's slices are ever read under another site's frame: each snippet resolves its own file, and any one missing refuses the whole analysis."""
-    placeholders = ",".join("?" * len(slice_ids))
-    snippets = {
-        row[0]
-        for row in conn.execute(
-            f"SELECT DISTINCT snippet FROM events WHERE slice_id IN ({placeholders})",
-            slice_ids,
-        )
-    }
-    if None in snippets or not snippets:
-        raise SystemExit(
-            "some of these slices carry no snippet id, so no site context "
-            "can be resolved for them — the snippet rides in from the "
-            "store's object key at load, so a row without one came from an "
-            "object outside the store's chunk key layout; the site's frame "
-            "is banked at data/context/<snippet>.md per the setup context step"
-        )
-    missing = sorted(
-        s for s in snippets if not (_data_root() / "context" / f"{s}.md").exists()
-    )
-    if missing:
-        raise SystemExit(
-            f"no site context at data/context/<snippet>.md for {missing} — it "
-            "carries what only the operator can state (what the site is for, "
-            "what a good and a bad session mean); the setup skill's context "
-            "step banks it there"
-        )
-    return {
-        s: (_data_root() / "context" / f"{s}.md").read_text() for s in sorted(snippets)
-    }
 
 
 def _declared_dataset() -> str | None:
     """The AE dataset name for `--help` to name, or None when there is no deployment declaring one — help has to render from anywhere, including outside a clone."""
     try:
         return _ae_dataset()
-    except (SystemExit, OSError):
+    except (Refused, OSError):
         return None
 
 
@@ -243,7 +111,7 @@ def _ls(args) -> None:
 
     prefix = _prefix(args)
     local = None
-    db = _resolve_db(required=False)
+    db = events_db(required=False)
     if db:
         local = {}
         for row in connect(db).execute("SELECT visitor_id, recorder_slice FROM slices"):
@@ -366,14 +234,14 @@ def _load_and_derive(db: str, prefix: str) -> None:
 
 def _load(args) -> None:
     """The chunks, then every derivation they left dirty — the two halves of making the store queryable, in the one verb that does both."""
-    _load_and_derive(_resolve_db(create=True), _prefix(args))
+    _load_and_derive(events_db(create=True), _prefix(args))
 
 
 def _doctor(args) -> None:
     """The heal narrates for as long as a corpus-wide re-derivation takes, and the report lands last — every check, each failing one carrying its fix text. The exit code is the one thing the caller is told without reading: nonzero means something in there is unhealthy."""
     from .doctor import run_doctor
 
-    report = run_doctor(deployment_root(), _resolve_db(required=False), _definition())
+    report = run_doctor(deployment_root(), events_db(required=False), _definition())
     _result(report)
     if not report["clean"]:
         raise SystemExit(1)
@@ -395,7 +263,7 @@ def _status(args) -> None:
     """Corpus accounting, and it must reconcile: analyzable + dropped + unmaterialized == events, every dropped event belonging to a discarded slice whose row names its reason. A dropped event with no named cause is exactly the silent loss this command exists to make impossible; the reasons themselves are a query over `slices`. Paid-analysis accounting rides along: the spend block reports the ledger's recorded dollars against the deployment's declared caps, period by period."""
     from .spend import spend_report
 
-    conn = connect(_resolve_db())
+    conn = connect(events_db())
     # Every figure here comes off an index or off `slices`, never off a walk of the
     # events table: at corpus scale one walk of its wide rows takes minutes. Visitors
     # are counted over slices; a visitor with events but no slice yet is inside the
@@ -520,11 +388,11 @@ def _compose_set_page(names: list[str]) -> Path:
         set_name,
     )
 
-    db = _resolve_db()
+    db = events_db()
     conn = connect(db)
     try:
-        rows = [_resolve(conn, s) for s in names]
-    except SystemExit as miss:
+        rows = [slice_row(conn, s) for s in names]
+    except Refused as miss:
         raise SystemExit(
             f"{miss} — open takes a URL, a composed page or analysis directory path, or a slice set from events.db"
         )
@@ -532,7 +400,7 @@ def _compose_set_page(names: list[str]) -> Path:
     groups: dict[str, list] = {}
     for row in rows:
         groups.setdefault(row["visitor_id"], []).append(row)
-    pages = _derived_root(db) / "pages"
+    pages = derived_root(db) / "pages"
 
     def build():
         # Each mount's topbar states its own visitor, so raw sets need no extra
@@ -557,9 +425,9 @@ def _compose_analysis_page(analysis_dir: Path) -> Path:
         materialize,
     )
 
-    db = _resolve_db()
+    db = events_db()
     conn = connect(db)
-    pages = _derived_root(db) / "pages"
+    pages = derived_root(db) / "pages"
 
     def build():
         table = analysis_slices(analysis_dir)
@@ -577,8 +445,8 @@ def _compose_analysis_page(analysis_dir: Path) -> Path:
         written, mounts = [pages / COMPONENT_NAME], []
         for run in runs:
             try:
-                rows = [_resolve(conn, s["slice"], s["visitor"]) for s in run]
-            except SystemExit as gone:
+                rows = [slice_row(conn, s["slice"], s["visitor"]) for s in run]
+            except Refused as gone:
                 # The analysis is a finding and is kept; the recording it cites is not, and
                 # the horizon takes it on its own schedule. So a window naming a slice the db
                 # no longer holds is the expected end of a citation, not a corruption.
@@ -654,162 +522,52 @@ def _browse(args) -> None:
     print(f"current timestamp: {utc_stamp()}")
     if argv[0] == "open":
         argv = _resolve_open(argv)
-    raise SystemExit(run(_data_root() / "browse", argv))
-
-
-def _inline_or_file(value: str | None) -> str | None:
-    """A value that may be the text itself or the path to a file holding it. The filesystem answers the question, and a value it cannot even ask about — too long for a filename, holding a newline — is text by that very fact."""
-    if not value:
-        return value
-    try:
-        path = Path(value)
-        return path.read_text() if path.is_file() else value
-    except OSError:
-        return value
-
-
-def _resolve_address(conn, name: str) -> tuple[sqlite3.Row, int | None, int | None]:
-    """A slice address → (row, window_start, window_end). A bare id is the whole slice; `<slice>#<k>` is its k-th route-boundary piece, the structural unit a price report offers when the slice alone out-prices the model's context."""
-    base, sep, k = name.partition("#")
-    row = _resolve(conn, base)
-    if not sep:
-        return row, None, None
-    from .window import slice_pieces
-
-    bounds = slice_pieces(conn, row["id"])
-    if len(bounds) < 2:
-        raise SystemExit(
-            f"slice {base} has no internal route boundaries — there are no "
-            f"pieces to address; widen --screenshot-interval instead"
-        )
-    if not k.isdigit() or not 1 <= int(k) <= len(bounds):
-        raise SystemExit(
-            f"slice {base} has pieces #1..#{len(bounds)}; {name!r} names "
-            f"none of them — price the slice to see them listed"
-        )
-    _, ws, we = bounds[int(k) - 1]
-    return row, ws, we
+    raise SystemExit(run(data_root() / "browse", argv))
 
 
 def _analyze(args) -> None:
-    from .engine import (
-        PayloadOverflow,
-        home_analysis,
-        price_analysis,
-        run_analysis,
-    )
+    from locus.evidence.speak import echo, everything_into, saying_into, started
 
-    db = _resolve_db()
-    conn = connect(db)
-    if conn.execute(
-        "SELECT 1 FROM slices WHERE recorder_slice = ?",
-        (args.question.rpartition("/")[2],),
-    ).fetchone():
+    from .analyses import answered, homed, price
+
+    conn = connect(events_db())
+    try:
+        names_a_slice = conn.execute(
+            "SELECT 1 FROM slices WHERE recorder_slice = ?",
+            (args.question.rpartition("/")[2],),
+        ).fetchone()
+    finally:
+        conn.close()
+    if names_a_slice:
         raise SystemExit(
             f"{args.question!r} is a slice id — the last positional argument "
             f"is the question; write the question itself (or the path to a "
             f"file holding it)"
         )
     question = _inline_or_file(args.question)
-    addressed = [_resolve_address(conn, s) for s in args.slices]
-    window_start = window_end = None
-    if any(ws is not None or we is not None for _, ws, we in addressed):
-        if len(addressed) > 1:
-            raise SystemExit(
-                "a piece address is an analysis of its own — name it alone"
-            )
-        _, window_start, window_end = addressed[0]
-    rows = [row for row, _, _ in addressed]
-    slice_ids = [row["id"] for row in rows]
-    from .window import resolve_window
-
-    window = resolve_window(conn, slice_ids, window_start, window_end)
-    if args.model:
-        from .model.cards import declared_card
-
-        try:
-            declared_card(args.model)
-        except ValueError as undeclared:
-            raise SystemExit(str(undeclared))
-        model = args.model
-    else:
-        from .model.cards import default_card
-
-        model = default_card()
-
-    common = {
-        "question": question,
-        "model": model,
-        "site_contexts": _site_contexts(conn, slice_ids),
-        "screenshot_interval_ms": args.screenshot_interval,
-    }
-
-    def report_price(price: dict) -> None:
-        """The fit-and-cost headline leads the result; the whittling surfaces (per-slice, pieces) follow it. A price that fits names the spending step."""
-        turn1 = price["turn1"]
-        cost = (
-            f", turn-1 input ${price['pricing']['turn1_input_usd']}"
-            if "pricing" in price
-            else ""
-        )
-        server = _local_server(model)
-        _result(
-            {
-                "current_timestamp": utc_stamp(),
-                "headline": (
-                    f"{price['model']}: "
-                    f"{'fits' if turn1['fits'] else 'does not fit'} — "
-                    f"{turn1['total_tokens']} tokens ({turn1['text_tokens']} text "
-                    f"+ {turn1['screenshot_tokens']} screenshots), {turn1['context_pct']}% "
-                    f"of context{cost}"
-                    + (server["line"] if server else "")
-                    + ("; add --run to send it" if turn1["fits"] else "")
-                ),
-                **price,
-                **({"local_server": server} if server else {}),
-            }
-        )
-
     if not args.run:
-        report_price(price_analysis(conn, window, **common))
-        return
-    from .model.cards import declared_pricing
-    from .spend import SpendWall, check_walls
-
-    # The wall is a ledger read, asked before the analysis has a home: a capped
-    # deployment refuses in milliseconds and leaves nothing in analyses/. The
-    # price reads the corpus and takes seconds on a large window, so the home
-    # is named and announced first and a price refusal says why in the log the
-    # caller was already pointed at.
-    if declared_pricing(model):
-        try:
-            check_walls()
-        except SpendWall as refusal:
-            raise SystemExit(str(refusal))
-    out_dir = home_analysis(_analysis_dir(db, rows))
-    started(out_dir)
-    with speaking_into(out_dir / "analysis.log"):
-        _last_word_on_termination(out_dir)
-        try:
-            result = run_analysis(conn, window, out_dir=out_dir, **common)
-        except PayloadOverflow as refused:
-            report_price(refused.price)
-            raise SystemExit(str(refused))
-        except SpendWall as refusal:
-            raise SystemExit(str(refusal))
-        _result(
-            {
-                "current_timestamp": utc_stamp(),
-                "headline": f"answered — {Path(result['response_path']).name}"
-                + (
-                    f"; {result['refused_screenshots']} pulled screenshot(s) "
-                    f"refused — no room left in the context"
-                    if result["refused_screenshots"]
-                    else ""
-                ),
-                **result,
-            }
+        priced = price(
+            args.slices,
+            question,
+            model=args.model,
+            screenshot_interval_ms=args.screenshot_interval,
         )
+        # Only the CLI has a --run step for a fitting price to name.
+        report = priced.report
+        if priced.fits:
+            report = {
+                **report,
+                "headline": report["headline"] + "; add --run to send it",
+            }
+        _result(report)
+        return
+    with homed(args.slices, args.model, args.screenshot_interval) as analysis:
+        log = analysis.dir / "analysis.log"
+        started(analysis.dir)
+        with saying_into(log) as saying, everything_into(saying):
+            _last_word_on_termination(analysis.dir)
+            answered(analysis, question)
+    echo(log)
 
 
 def _last_word_on_termination(out_dir: Path) -> None:
@@ -827,6 +585,17 @@ def _last_word_on_termination(out_dir: Path) -> None:
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, stopped)
+
+
+def _inline_or_file(value: str | None) -> str | None:
+    """A value that may be the text itself or the path to a file holding it. The filesystem answers the question, and a value it cannot even ask about — too long for a filename, holding a newline — is text by that very fact."""
+    if not value:
+        return value
+    try:
+        path = Path(value)
+        return path.read_text() if path.is_file() else value
+    except OSError:
+        return value
 
 
 def _ae(args) -> None:
@@ -929,7 +698,9 @@ def main(argv=None) -> None:
         help="put a question to the model over recorded evidence — "
         "an invocation prices the composed model-payload exactly, "
         "spending nothing, and a price that fits names the "
-        "second, deliberate step that sends it",
+        "second, deliberate step that sends it; work over several analyses "
+        "is a Python script over locus.analysis.analyses (its docstring "
+        "says how)",
     )
     p.add_argument(
         "slices",
@@ -1001,11 +772,15 @@ def main(argv=None) -> None:
     p.set_defaults(fn=_usage)
 
     args = parser.parse_args(argv)
-    if not _main_opens(args):
-        args.fn(args)
-        return
-    with _speaking(args.command):
-        args.fn(args)
+    # A refusal from anywhere below ends the run with its message as the exit message.
+    try:
+        if not _main_opens(args):
+            args.fn(args)
+            return
+        with _speaking(args.command):
+            args.fn(args)
+    except Refused as refusal:
+        raise SystemExit(str(refusal)) from None
 
 
 if __name__ == "__main__":

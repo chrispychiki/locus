@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .assets import script
+from .refusal import Refused
 from .speak import beating
 from .user_activity import user_activity_clause
 
@@ -170,12 +171,12 @@ _LOADED_CODE = _read_code_vintage()
 
 
 def installed_vintages(definition: dict) -> dict[str, str]:
-    """The installed identity's two parts: the code's as this process loaded it, and the definition's (see the module docstring). Exits when the code's could not be read: with require_bun's message when bun is missing, else with the reason."""
+    """The installed identity's two parts: the code's as this process loaded it, and the definition's (see the module docstring). Refuses when the code's could not be read: with require_bun's message when bun is missing, else with the reason."""
     if isinstance(_LOADED_CODE, VintageUnreadable):
         from .slices import require_bun
 
         require_bun()
-        raise SystemExit(str(_LOADED_CODE))
+        raise Refused(str(_LOADED_CODE))
     return {
         "code": _LOADED_CODE,
         "definition": _digest_strings([_declared(definition)]),
@@ -206,7 +207,7 @@ def derivations_stale(conn: sqlite3.Connection, definition: dict) -> bool:
 
 
 def stale_stage(conn: sqlite3.Connection, definition: dict) -> str | None:
-    """The stage the heal starts at, everything after it re-deriving too, or None when the db is current: sessions when only the definition changed, timestamps — the whole path — otherwise. Exits with the reason when the installed identity cannot be read."""
+    """The stage the heal starts at, everything after it re-deriving too, or None when the db is current: sessions when only the definition changed, timestamps — the whole path — otherwise. Refuses with the reason when the installed identity cannot be read."""
     return _stale_stage(conn, installed_vintages(definition))
 
 
@@ -311,16 +312,14 @@ def _every_visitor(conn: sqlite3.Connection) -> list[str]:
 def run_distill(db: str, full: bool = False) -> None:
     """Run the distillation pass — the mechanism only; finish_derivations owns the vintage stamp, because only the whole path can claim currency. Incremental by default — it distills only visitors with undistilled rows. `full` re-distills every visitor, for when the deriving code itself changed.
 
-    The pass inherits this process's descriptors and writes straight to them. This process's streams flush first, or buffered lines would surface after everything the subprocess said."""
+    The pass inherits this process's descriptors and writes straight to them, so a pass that fails has said why before this raises its exit status. This process's streams flush first, or buffered lines would surface after everything the subprocess said."""
     from .slices import require_bun
 
     require_bun()
     sys.stdout.flush()
     sys.stderr.flush()
     cmd = ["bun", str(script("distill.js")), db] + (["--all"] if full else [])
-    result = subprocess.run(cmd, check=False)
-    if result.returncode != 0:
-        raise SystemExit(result.returncode)
+    subprocess.run(cmd, check=True)
 
 
 def _not_current() -> tuple[str, list]:

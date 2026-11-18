@@ -162,11 +162,11 @@ def _prompts(labels):
     return SYSTEM, TASK, [TOOL]
 
 
-def _cost(conn, model, sids, ws=None, we=None):
+def _cost(conn, model, sids, ws=None, we=None, *, moments=screenshot_moments):
     window = resolve_window(conn, sids, ws, we)
     (counted,) = model.count(
         conn,
-        [(window, _prompts(window.labels), screenshot_moments(conn, window))],
+        [(window, _prompts(window.labels), moments(conn, window))],
         {"site": SITE},
     )
     return counted.text_tokens + counted.screenshot_tokens
@@ -560,14 +560,33 @@ def test_a_slice_with_no_routes_offers_no_pieces(conn):
     price = _price(conn, [1], whole - 1, model)
     assert price["turn1"]["fits"] is False
     (entry,) = price["pieces"]
-    assert "address" not in entry and "--screenshot-interval" in entry["note"], (
+    assert "address" not in entry and "screenshot interval" in entry["note"], (
         "an indivisible slice says so instead of inventing cut points"
     )
 
 
+def test_a_price_over_budget_counts_the_widest_interval(conn):
+    """The text holds a line per screenshot, so it shrinks as the interval widens: a price over the budget counts the payload at the widest interval, the window's and each indivisible slice's."""
+    model = _model()
+    widest = _cost(
+        conn,
+        model,
+        [1],
+        moments=lambda conn, window: screenshot_moments(
+            conn, window, screenshot_interval_ms=10**12
+        ),
+    )
+    assert widest < _cost(conn, model, [1])
+
+    price = _price(conn, [1], widest, model)
+    assert price["turn1"]["widest_interval_tokens"] == widest
+    (entry,) = price["pieces"]
+    assert f"at the widest screenshot interval it is {widest} tokens" in entry["note"]
+
+
 def test_bad_sets_fail_at_resolution(conn):
     """The walls fire where the address is resolved — a bad set never reaches pricing or composition."""
-    with pytest.raises(ValueError, match="duplicates"):
+    with pytest.raises(ValueError, match="named more than once"):
         resolve_window(conn, [1, 1])
     with pytest.raises(ValueError, match="unknown"):
         resolve_window(conn, [99])

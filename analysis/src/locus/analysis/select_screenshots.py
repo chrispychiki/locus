@@ -101,3 +101,8 @@ def screenshot_moments(
         )
         moments[s.slice_id] = sel.timestamps
     return moments
+
+
+def widest_interval_ms(window) -> int:
+    """A screenshot interval wider than every slice's screenshot-addressable bounds: any wider one selects the same moments, so it gives the fewest activity-screenshots any interval can."""
+    return 1 + max(s.end_ts - s.screenshot_start_ts for s in window.slices)

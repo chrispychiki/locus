@@ -18,7 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .model.protocol import Conversation
-from .select_screenshots import SCREENSHOT_INTERVAL_MS, screenshot_moments
+from .select_screenshots import (
+    SCREENSHOT_INTERVAL_MS,
+    screenshot_moments,
+    widest_interval_ms,
+)
 
 
 def image_geometry(model: str, width: int, height: int, tokens: int) -> tuple[int, int]:
@@ -296,7 +300,7 @@ def price_payload(
 ) -> dict:
     """Price one model-payload, exactly, spending nothing — the default `locus analyze` invocation, over a resolved window (window.resolve_window).
 
-    The whole composed turn-1 payload is counted and stated against the card's context: total tokens, context percentage, and whether it fits under headroom x context. When the window holds several slices, each is also priced standalone — the whittling surface. When one slice alone out-prices the budget, its route-boundary pieces (window.slice_pieces) are enumerated and priced, each addressable as `<slice>#<k>`.
+    The whole composed turn-1 payload is counted and stated against the card's context: total tokens, context percentage, and whether it fits under headroom x context. When the window holds several slices, each is also priced standalone — the whittling surface. When one slice alone out-prices the budget, its route-boundary pieces (window.slice_pieces) are enumerated and priced, each addressable as `<slice>#<k>`. A payload over the budget is also counted at the widest screenshot interval (`widest_interval_tokens`), which says whether widening the interval can fit it at all.
 
     prompts(labels) → (system_prompt, task, tools) supplies the contract for a window with those slice labels, so every measured set is counted under the exact request its own run would send. cost_model/context_tokens/headroom exist for tests to inject; production callers pass the model name and let cost_model_for resolve them.
     """
@@ -306,11 +310,15 @@ def price_payload(
         cost_model, context_tokens, headroom = cost_model_for(model)
     budget = int(context_tokens * headroom)
 
-    def measure(windows: list) -> list[dict]:
+    def measure(windows: list, *, widest: bool = False) -> list[dict]:
         sets = []
         for win in windows:
             moments = screenshot_moments(
-                conn, win, screenshot_interval_ms=screenshot_interval_ms
+                conn,
+                win,
+                screenshot_interval_ms=(
+                    widest_interval_ms(win) if widest else screenshot_interval_ms
+                ),
             )
             sets.append((win, prompts(win.labels), moments))
         counted = cost_model.count(conn, sets, site_contexts)
@@ -366,9 +374,9 @@ def price_payload(
     oversized = []
     if standalone:
         per_slice = []
-        for s, m in zip(window.slices, per_slice_measured):
+        for s, win, m in zip(window.slices, standalone, per_slice_measured):
             if m["total"] > budget:
-                oversized.append(s)
+                oversized.append((s, win))
             per_slice.append(
                 {
                     "slice": s.slice,
@@ -379,34 +387,43 @@ def price_payload(
             )
         price["per_slice"] = per_slice
     elif total > budget:
-        oversized = list(window.slices)
+        oversized = [(window.slices[0], window)]
 
-    if oversized:
-        pieces, windows = [], []
-        for s in oversized:
-            bounds = slice_pieces(conn, s.slice_id)
-            if len(bounds) < 2:
-                pieces.append(
-                    {
-                        "slice": s.slice,
-                        "note": (
-                            "no internal route boundaries to divide at — "
-                            "widen --screenshot-interval to shrink this "
-                            "slice's screenshot spend"
-                        ),
-                    }
-                )
-                continue
-            for k, (url, ws, we) in enumerate(bounds, 1):
-                pieces.append({"address": f"{s.slice}#{k}", "page": url})
-                windows.append(resolve_window(conn, [s.slice_id], ws, we))
-        addressed = [piece for piece in pieces if "address" in piece]
-        for piece, m in zip(addressed, measure(windows), strict=True):
-            piece.update(
-                turn1_tokens=m["total"],
-                context_pct=pct(m["total"]),
-                fits=m["total"] <= budget,
-            )
+    pieces, windows, indivisible = [], [], []
+    for s, win in oversized:
+        bounds = slice_pieces(conn, s.slice_id)
+        if len(bounds) < 2:
+            piece = {"slice": s.slice}
+            pieces.append(piece)
+            indivisible.append((piece, win))
+            continue
+        for k, (url, ws, we) in enumerate(bounds, 1):
+            pieces.append({"address": f"{s.slice}#{k}", "page": url})
+            windows.append(resolve_window(conn, [s.slice_id], ws, we))
+    addressed = [piece for piece in pieces if "address" in piece]
+    for piece, m in zip(addressed, measure(windows), strict=True):
+        piece.update(
+            turn1_tokens=m["total"],
+            context_pct=pct(m["total"]),
+            fits=m["total"] <= budget,
+        )
+    if pieces:
         price["pieces"] = pieces
+
+    # Whether any interval fits is the total at the widest one: the text holds a line per
+    # screenshot, so the text at this interval overstates what a wider one sends.
+    over = ([window] if total > budget else []) + [win for _, win in indivisible]
+    over = list({id(win): win for win in over}.values())
+    widest = {
+        id(win): m["total"]
+        for win, m in zip(over, measure(over, widest=True), strict=True)
+    }
+    if total > budget:
+        price["turn1"]["widest_interval_tokens"] = widest[id(window)]
+    for piece, win in indivisible:
+        piece["note"] = (
+            "no internal route boundaries to divide at; at the widest screenshot "
+            f"interval it is {widest[id(win)]} tokens"
+        )
 
     return price

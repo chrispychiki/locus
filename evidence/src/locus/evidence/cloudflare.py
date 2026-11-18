@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 
+from .refusal import Refused
+
 # The Cloudflare REST API root — every plane's endpoint composes from it.
 CF_API = "https://api.cloudflare.com/client/v4"
 
@@ -17,13 +19,13 @@ CF_API = "https://api.cloudflare.com/client/v4"
 def account_and_token(plane: str) -> tuple[str, str]:
     account_id = declared_account()
     if account_id is None:
-        raise SystemExit(
+        raise Refused(
             f"CLOUDFLARE_ACCOUNT_ID is not set (store/.env); {plane} is a "
             f"Cloudflare-only plane"
         )
     token = os.environ.get("CLOUDFLARE_API_TOKEN")
     if not token:
-        raise SystemExit(
+        raise Refused(
             f"CLOUDFLARE_API_TOKEN is not set (store/.env); reading {plane} "
             f"needs the token to carry Account Analytics: Read"
         )

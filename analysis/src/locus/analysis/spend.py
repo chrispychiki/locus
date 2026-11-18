@@ -19,12 +19,14 @@ The card is a price cache, and enforcement reads only it — but it is verified 
 import json
 import math
 import os
-import sys
 import time
 import tomllib
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from locus.evidence.refusal import Refused
+from locus.evidence.speak import say
 
 SPEND_FILE = "spend.toml"
 LEDGER_FILE = "spend.jsonl"
@@ -40,7 +42,7 @@ REGISTRY_TIMEOUT_S = 10
 _VERIFIED: set[str] = set()
 
 
-class SpendWall(RuntimeError):
+class SpendWall(Refused):
     """A declared spend cap is reached: the paid call is refused before its request goes to the wire. The message names the cap, the recorded spend, the period, and the declaration whose edit raises it."""
 
 
@@ -200,12 +202,11 @@ def guard_paid_call(billing: dict) -> None:
         _VERIFIED.add(model)
         verdict = verify_prices(billing["model_id"], billing["prices"])
         if verdict["status"] == "drift":
-            print(
+            say(
                 f"price drift on {model}: {verdict['mismatches']} — the "
                 f"ledger and walls run on the declared prices; update the "
                 f"card's pricing block in config/cards/{model}.toml if the registry "
-                f"is right",
-                file=sys.stderr,
+                f"is right"
             )
 
 

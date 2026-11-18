@@ -4,6 +4,7 @@ from _support import FIXTURE, read_recording
 from locus.evidence.db import connect
 from locus.evidence.derive import VintageUnreadable
 from locus.evidence.hydrate import hydrate
+from locus.evidence.refusal import Refused
 
 DEFINITION = {
     "session": {"inactivity_minutes": 30},
@@ -238,16 +239,16 @@ def test_the_code_identity_is_the_one_read_as_the_process_loaded_the_code(
     assert derive_mod.stale_stage(conn, DEFINITION) == "timestamps"
 
 
-def test_code_unreadable_at_load_exits_with_the_reason(monkeypatch):
+def test_code_unreadable_at_load_refuses_with_the_reason(monkeypatch):
     monkeypatch.setattr(
         derive_mod,
         "_LOADED_CODE",
         VintageUnreadable("reading the derivation's JavaScript failed"),
     )
-    with pytest.raises(SystemExit, match="JavaScript failed"):
+    with pytest.raises(Refused, match="JavaScript failed"):
         derive_mod.installed_vintages(DEFINITION)
     monkeypatch.setattr("shutil.which", lambda cmd: None)
-    with pytest.raises(SystemExit, match="no bun on PATH"):
+    with pytest.raises(Refused, match="no bun on PATH"):
         derive_mod.installed_vintages(DEFINITION)
 
 

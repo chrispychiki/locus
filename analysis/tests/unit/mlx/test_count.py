@@ -7,6 +7,7 @@ import pytest
 from locus.analysis import budget
 from locus.analysis.mlx import count
 from locus.analysis.model.cards import load_card
+from locus.evidence.refusal import Refused
 from PIL import Image
 
 CARD = load_card("qwen3.6-35b-a3b-6bit")
@@ -184,14 +185,14 @@ def test_a_card_value_outside_what_the_processor_encodes_is_refused(monkeypatch)
 
 def test_an_unjudged_upstream_refuses_to_count(monkeypatch):
     monkeypatch.setattr(count, "EXPECTED_CHAT_HANDLER_SHA256", "0" * 64)
-    with pytest.raises(SystemExit, match="upstream drift"):
+    with pytest.raises(Refused, match="upstream drift"):
         count._verify_upstream()
 
 
 def test_a_processor_of_another_familys_module_refuses_to_count():
     with count._serving(MODEL):
         processor, _ = count._resources(MODEL)
-    with pytest.raises(SystemExit, match="judged on for family gemma4"):
+    with pytest.raises(Refused, match="judged on for family gemma4"):
         count._verify_processor(processor, "gemma4")
 
 
@@ -206,7 +207,7 @@ def test_an_image_processor_outside_the_judged_module_refuses_to_count():
     held = processor.image_processor
     processor.image_processor = Unjudged()
     try:
-        with pytest.raises(SystemExit, match="Unjudged"):
+        with pytest.raises(Refused, match="Unjudged"):
             count._verify_processor(processor, "qwen3")
     finally:
         processor.image_processor = held
@@ -265,7 +266,7 @@ def test_the_count_runs_under_the_servers_declared_env(tmp_path, monkeypatch):
 
 
 def test_a_model_not_on_this_machine_fails_loud_without_fetching():
-    with pytest.raises(RuntimeError, match="not in this machine's Hugging Face cache"):
+    with pytest.raises(Refused, match="not in this machine's Hugging Face cache"):
         count._local_files("nobody-here/not-a-cached-model")
 
 
@@ -297,3 +298,31 @@ def test_a_count_setting_only_this_shell_holds_is_not_read(tmp_path, monkeypatch
     monkeypatch.setenv("MLX_VLM_MAX_PIXELS", str(256 * 256))
     assert count.prompt_tokens(request) == declared
     assert os.environ["MLX_VLM_MAX_PIXELS"] == str(256 * 256)
+
+
+def test_counting_holds_the_serving_environment_one_at_a_time(monkeypatch):
+    """The serving environment is the process's, so a count on one thread waits out a count on another."""
+    import os
+    import threading
+    import time
+
+    from locus.analysis.mlx import serve
+
+    monkeypatch.setattr(count, "_slug", lambda model: model)
+    monkeypatch.setattr(serve, "serving_env", lambda slug: {"LOCUS_PROBE": slug})
+    seen = []
+
+    def counting(model: str) -> None:
+        with count._serving(model):
+            seen.append(("in", model, os.environ["LOCUS_PROBE"]))
+            time.sleep(0.2)
+            seen.append(("out", model, os.environ["LOCUS_PROBE"]))
+
+    threads = [threading.Thread(target=counting, args=(m,)) for m in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert [event for event, _, _ in seen] == ["in", "out", "in", "out"]
+    assert all(model == env for _, model, env in seen)
+    assert "LOCUS_PROBE" not in os.environ

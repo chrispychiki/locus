@@ -27,6 +27,7 @@ from locus.evidence.derive import (
     finish_derivations,
     stranded_events,
 )
+from locus.evidence.refusal import Refused
 
 PROFILE_CAP_BYTES = 4096
 
@@ -66,7 +67,7 @@ def _bun_check() -> dict:
     try:
         require_bun()
         return {"check": "bun", "ok": True}
-    except SystemExit as missing:
+    except Refused as missing:
         return {"check": "bun", "ok": False, "fix": str(missing)}
 
 
@@ -114,7 +115,7 @@ def _derivations_check(db: str | None, definition: dict) -> dict:
     conn = connect(db)
     try:
         stale = derivations_stale(conn, definition)
-    except SystemExit as unreadable:
+    except Refused as unreadable:
         found = {"stranded_events": stranded_events(conn)}
         conn.close()
         return {
@@ -165,7 +166,7 @@ def _retention_check(deployment_root: Path, db: str | None, definition: dict) ->
     try:
         days = horizon_days(deployment_root)
         cutoff = horizon_cutoff(deployment_root)
-    except SystemExit as refusal:
+    except Refused as refusal:
         return {"check": "retention", "ok": False, "finding": str(refusal)}
     if db is None:
         return {

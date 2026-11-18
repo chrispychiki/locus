@@ -21,6 +21,7 @@ from pathlib import Path
 
 from .clock import utc_stamp
 from .cloudflare import r2_endpoint, r2_s3_credentials
+from .refusal import Refused
 
 
 def _write_profile() -> None:
@@ -92,7 +93,10 @@ def main(argv=None) -> None:
     )
     args = parser.parse_args(argv)
     if args.write_profile:
-        _write_profile()
+        try:
+            _write_profile()
+        except Refused as refusal:
+            raise SystemExit(str(refusal)) from None
         return
     if args.env:
         from .deployment import parse_env_file

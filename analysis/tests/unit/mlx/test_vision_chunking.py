@@ -15,6 +15,7 @@ from locus.analysis.mlx.vision_chunking import (
     image_groups,
     install_vision_encode_chunking,
 )
+from locus.evidence.refusal import Refused
 from mlx_vlm.models.qwen3_vl.config import VisionConfig
 from mlx_vlm.models.qwen3_vl.vision import VisionModel
 
@@ -54,7 +55,7 @@ class TestInstall:
     def test_refuses_boot_on_upstream_source_drift(self, monkeypatch):
         monkeypatch.setattr(vc, "EXPECTED_CALL_SHA256", "0" * 64)
         before = VisionModel.__call__
-        with pytest.raises(SystemExit, match="upstream drift"):
+        with pytest.raises(Refused, match="upstream drift"):
             install_vision_encode_chunking(4096 * 4096)
         assert VisionModel.__call__ is before
 

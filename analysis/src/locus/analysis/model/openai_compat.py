@@ -418,14 +418,20 @@ class OpenAICompatConversation(Conversation):
         return "stream"
 
 
-def server_admission(base_url: str) -> dict | None:
-    """The server's admission state right now — its /health `admission` block (`running`, `waiting`) — or None when nothing answers at the card's base_url: no server, or one still loading its weights."""
+def server_health(base_url: str) -> dict | None:
+    """The server's /health right now — among it `loaded_model`, the repo it serves, and `admission` (`running`, `waiting`) — or None when nothing answers at the card's base_url: no server, or one still loading its weights."""
     from urllib.error import URLError
     from urllib.request import urlopen
 
     health = base_url.rstrip("/").removesuffix("/v1") + "/health"
     try:
         with urlopen(health, timeout=2) as response:
-            return json.load(response).get("admission")
+            return json.load(response)
     except (URLError, OSError, ValueError):
         return None
+
+
+def server_admission(base_url: str) -> dict | None:
+    """The server's admission state right now, its /health `admission` block, or None when nothing answers (server_health)."""
+    health = server_health(base_url)
+    return None if health is None else health.get("admission")

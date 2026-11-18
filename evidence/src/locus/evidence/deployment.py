@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from .cloudflare import CF_API
+from .refusal import Refused
 
 DATA_DIR = "data"
 CONFIG_DIR = "config"
@@ -32,7 +33,7 @@ def deployment_root() -> Path:
     for directory in (Path.cwd(), *Path.cwd().parents):
         if (directory / "store" / "wrangler.toml").exists():
             return directory
-    raise SystemExit(
+    raise Refused(
         f"not inside a Locus deployment: no store/wrangler.toml found from "
         f"{Path.cwd()} upward — run this from inside the clone; the setup "
         f"skill has the steps"
@@ -85,7 +86,7 @@ def bucket() -> str:
     buckets = _wrangler().get("r2_buckets") or []
     if buckets and buckets[0].get("bucket_name"):
         return buckets[0]["bucket_name"]
-    raise SystemExit(
+    raise Refused(
         f"{deployment_root() / 'store' / 'wrangler.toml'} declares no r2_buckets[0].bucket_name"
     )
 
@@ -109,7 +110,7 @@ def ae_dataset() -> str | None:
     if not datasets:
         return None
     if "dataset" not in datasets[0]:
-        raise SystemExit(
+        raise Refused(
             f"{deployment_root() / 'store' / 'wrangler.toml'} declares "
             f"analytics_engine_datasets[0] without a dataset name"
         )
@@ -128,25 +129,25 @@ def definitions(root: Path | None = None) -> dict:
     """The operator's definition of a session and of engaged, as declared in config/definitions.toml under the deployment root (`root`, or the one found from cwd), validated: the sessions table is derived by exactly these values (sessions.py), so a declaration that silently failed to shape it is the one failure this read refuses — an unknown table or key, a missing key, a value that is not a non-negative number, each named with the file."""
     path = (root or deployment_root()) / CONFIG_DIR / DEFINITIONS_FILE
     if not path.exists():
-        raise SystemExit(
+        raise Refused(
             f"no {path}: the operator's session definition ships with the repo "
             f"— restore the file"
         )
     declared = tomllib.loads(path.read_text())
     unknown = set(declared) - set(_DEFINITION_SHAPE)
     if unknown:
-        raise SystemExit(f"{path} declares unknown tables {sorted(unknown)}")
+        raise Refused(f"{path} declares unknown tables {sorted(unknown)}")
     for table, keys in _DEFINITION_SHAPE.items():
         block = declared.get(table)
         if not isinstance(block, dict):
-            raise SystemExit(f"{path} declares no [{table}] table")
+            raise Refused(f"{path} declares no [{table}] table")
         stray = set(block) - set(keys)
         if stray:
-            raise SystemExit(f"{path}: [{table}] declares unknown keys {sorted(stray)}")
+            raise Refused(f"{path}: [{table}] declares unknown keys {sorted(stray)}")
         for key, kinds in keys.items():
             value = block.get(key)
             if not isinstance(value, kinds) or isinstance(value, bool) or value < 0:
-                raise SystemExit(
+                raise Refused(
                     f"{path}: [{table}].{key} must be a non-negative number, not {value!r}"
                 )
     return {
@@ -160,7 +161,7 @@ def worker_name() -> str:
     """The worker's name, from its one declaration in store/wrangler.toml."""
     name = _wrangler().get("name")
     if not name:
-        raise SystemExit(
+        raise Refused(
             f"{deployment_root() / 'store' / 'wrangler.toml'} declares no worker name"
         )
     return name
@@ -172,7 +173,7 @@ def worker_url() -> str:
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
     token = os.environ.get("CLOUDFLARE_API_TOKEN")
     if not account or not token:
-        raise SystemExit(
+        raise Refused(
             "resolving the worker URL needs CLOUDFLARE_ACCOUNT_ID and "
             "CLOUDFLARE_API_TOKEN (store/.env) — the workers.dev subdomain is "
             "account state, readable only with the deployment's credentials"
@@ -185,17 +186,17 @@ def worker_url() -> str:
         with urllib.request.urlopen(request, timeout=10) as response:
             body = json.loads(response.read())
     except urllib.error.HTTPError as error:
-        raise SystemExit(
+        raise Refused(
             f"the Cloudflare API refused the workers.dev subdomain read "
             f"({error.code}): {error.read().decode(errors='replace')[:500]} — "
             f"the token in store/.env needs a Workers scope to read it"
         )
     except urllib.error.URLError as error:
-        raise SystemExit(
+        raise Refused(
             f"could not reach the Cloudflare API to resolve the workers.dev subdomain: {error.reason}"
         )
     if not body.get("success") or not (body.get("result") or {}).get("subdomain"):
-        raise SystemExit(
+        raise Refused(
             f"the Cloudflare API returned no workers.dev subdomain for the account: {body.get('errors') or body}"
         )
     return f"https://{worker_name()}.{body['result']['subdomain']}.workers.dev"

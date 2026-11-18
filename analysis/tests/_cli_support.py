@@ -39,6 +39,12 @@ def shipped_definition(tmp_path):
     horizon_at(tmp_path)
 
 
+def deploy_at(monkeypatch, root: Path) -> None:
+    """The deployment the CLI and the analyses it resolves (resolve.py) find, at `root`."""
+    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: root)
+    monkeypatch.setattr("locus.analysis.resolve.deployment_root", lambda: root)
+
+
 def data_home(tmp_path: Path) -> Path:
     """The test deployment's accreted data home, as the CLI resolves it under the patched root."""
     home = tmp_path / "data"
@@ -69,7 +75,7 @@ def output(name: str, payload: dict) -> Path:
 
 
 def loaded_fixture_db(tmp_path, monkeypatch):
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     db = str(data_home(tmp_path) / "events.db")
     from locus.evidence.hydrate import hydrate
     from locus.evidence.slices import materialize_slices

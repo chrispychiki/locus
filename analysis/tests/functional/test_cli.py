@@ -13,6 +13,7 @@ from _cli_support import (
     artifact,
     data_home,
     definitions_into,
+    deploy_at,
     inline_echo,
     loaded_fixture_db,
     local_default_card,  # noqa: F401 — autouse fixture, registered by import
@@ -45,7 +46,7 @@ def no_server_answers(monkeypatch):
     """A verb that prices a local card asks that card's server how busy it is. No test here is about the server, so the query is stubbed to answer as an absent server does, whatever is running on this machine."""
     from locus.analysis.model import openai_compat
 
-    monkeypatch.setattr(openai_compat, "server_admission", lambda base_url: None)
+    monkeypatch.setattr(openai_compat, "server_health", lambda base_url: None)
 
 
 def read_output(capsys):
@@ -67,7 +68,7 @@ def bracket(out: str) -> list[str]:
 
 
 def test_cli_status_select_and_open_materialization(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     db = str(data_home(tmp_path) / "events.db")
 
     from locus.evidence.hydrate import hydrate
@@ -239,7 +240,7 @@ def test_a_load_says_everything_to_its_output_and_hands_over_an_address(
     )
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     midway = {}
     real_get = store.get
@@ -300,7 +301,7 @@ def test_neither_documentation_nor_a_usage_error_opens_a_log(
     tmp_path, capsys, monkeypatch
 ):
     """Neither is a run: no verb executed, so there is nothing to address."""
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     for documentation in (["--help"], ["load", "--help"], ["browse", "help"]):
         with pytest.raises(SystemExit) as exit_:
@@ -371,7 +372,7 @@ def test_cli_ls_inventory_and_precise_load(tmp_path, capsys, monkeypatch):
 
     monkeypatch.setattr("locus.evidence.store.store_for", fake_store_for)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     prefix_a = f"snip01/{slice_date(rid_a)}/{VISITOR}/{rid_a}"
     main(["load", prefix_a])
@@ -444,7 +445,7 @@ def test_each_read_run_owns_its_output(tmp_path, capsys, monkeypatch):
     )
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     main(["ls"])
     first = artifact(capsys.readouterr().out)
@@ -472,7 +473,7 @@ def test_reload_skips_unchanged_chunks_and_refetches_a_changed_one(
     store = FakeStore({key: chunk_blob(rid, stream)})
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     gets = []
     real_get = store.get
@@ -517,7 +518,7 @@ def test_load_keeps_each_chunks_store_arrival_time(tmp_path, capsys, monkeypatch
     store = FakeStore({key: chunk_blob(rid, stream)}, uploaded={key: uploaded})
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     db = data_home(tmp_path) / "events.db"
     main(["load"])
@@ -534,7 +535,7 @@ def test_a_full_rederivation_is_said_on_the_outcome_line(tmp_path, capsys, monke
     store = FakeStore({key: chunk_blob(rid, stream)})
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     main(["load"])
     assert "re-derived every visitor" not in capsys.readouterr().out
@@ -566,7 +567,7 @@ def test_a_load_that_dies_before_distillation_is_finished_by_the_next_load(
     store = FakeStore({key: chunk_blob(rid, stream)})
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     gets = []
     real_get = store.get
@@ -634,7 +635,7 @@ def test_a_load_after_a_code_change_re_derives_everything(
     store = FakeStore({key_a: chunk_blob(rid_a, stream[0:2])})
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     passes = []
     real_distill = derive_mod.run_distill
@@ -706,7 +707,7 @@ def test_status_names_stale_derivations_and_doctor_heals_them(
 
 
 def test_an_undistilled_db_is_not_stale_merely_underived(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     db = str(data_home(tmp_path) / "events.db")
 
     from locus.evidence.hydrate import hydrate
@@ -743,7 +744,7 @@ def test_a_lossy_object_is_re_fetched_every_load_while_a_clean_one_is_skipped(
     )
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     gets = []
     real_get = store.get
@@ -772,7 +773,7 @@ def test_a_prefix_no_key_can_begin_is_refused_before_the_store(tmp_path, monkeyp
     store.objects = lambda prefix="": listed.append(prefix) or real_objects(prefix)
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     for verb in ("ls", "load"):
         with pytest.raises(SystemExit, match="no wildcards") as refused:
@@ -799,7 +800,7 @@ def test_a_load_counts_the_chunks_it_could_not_take_whole(
     store = FakeStore(blobs)
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     main(["load", "snip01/"])
     said = artifact(capsys.readouterr().out).read_text()
@@ -818,7 +819,7 @@ def test_coverage_names_events_that_belong_to_no_slice(tmp_path, capsys, monkeyp
     # An event hydrated but its slice never materialized is a real state — a load that died between
     # the two. The discard reasons cannot speak for it, because it belongs to no slices row: unnamed, it surfaces
     # only as a coverage block that does not add up, which is exactly the silent loss `status` denies.
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     db = str(data_home(tmp_path) / "events.db")
 
     from locus.evidence.hydrate import hydrate
@@ -867,7 +868,7 @@ def test_load_lands_the_recorder_error_log(tmp_path, capsys, monkeypatch):
     )
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     main(["load"])
     rows = (
@@ -901,7 +902,7 @@ def test_ls_returns_every_slice_at_any_scale(tmp_path, capsys, monkeypatch):
     store = FakeStore(dict(chunk_at(f"v{i:04d}-visitor", T0 + i) for i in range(55)))
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     # Every slice, however large the store — the rows are what a completeness read
     # joins against, and there is no size at which they stop coming. They land
@@ -915,7 +916,7 @@ def test_ls_returns_every_slice_at_any_scale(tmp_path, capsys, monkeypatch):
 
 def test_screenshot_pricing_follows_the_card(tmp_path, capsys, monkeypatch):
     # A screenshot's cost on the wire is the model card's per-image token value for its kind.
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     db = str(data_home(tmp_path) / "events.db")
 
     from locus.evidence.hydrate import hydrate
@@ -961,7 +962,7 @@ def test_screenshot_pricing_follows_the_card(tmp_path, capsys, monkeypatch):
 
 
 def test_analyze_model_flag_selects_over_the_roster(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     db = str(data_home(tmp_path) / "events.db")
 
     from locus.evidence.hydrate import hydrate
@@ -1025,7 +1026,7 @@ def test_ae_reports_its_sampling_state(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
     monkeypatch.setattr("locus.analysis.ae._ae_dataset", lambda: "locus_capture")
     monkeypatch.setattr("locus.analysis.ae.deployment_root", lambda: tmp_path)
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     _real_schema_into(tmp_path)
 
     main(["ae", "SELECT 1"])
@@ -1100,7 +1101,7 @@ def test_ae_names_positions_from_the_layout(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
     monkeypatch.setattr("locus.analysis.ae._ae_dataset", lambda: "locus_capture")
     monkeypatch.setattr("locus.analysis.ae.deployment_root", lambda: tmp_path)
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     _real_schema_into(tmp_path)
 
     main(["ae", "SELECT *"])
@@ -1139,7 +1140,7 @@ def test_ae_zero_shaped_result_carries_its_diagnosis(tmp_path, capsys, monkeypat
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
     monkeypatch.setattr("locus.analysis.ae._ae_dataset", lambda: "locus_capture")
     monkeypatch.setattr("locus.analysis.ae.deployment_root", lambda: tmp_path)
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     _real_schema_into(tmp_path)
 
     # The genesis shape: a well-formed row holding 0 is the same absence as an
@@ -1200,7 +1201,7 @@ def test_ae_expands_ms_datetimes_clientside(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
     monkeypatch.setattr("locus.analysis.ae._ae_dataset", lambda: None)
     monkeypatch.setattr("locus.analysis.ae.deployment_root", lambda: tmp_path)
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
 
     main(
         [
@@ -1271,32 +1272,33 @@ def test_a_legal_slice_id_collision_is_addressable_visitor_qualified(
     # visitors can legally coincide on one id. The bare id refuses with the
     # qualified addresses ready to paste; the qualified address resolves.
     from _support import env, full_snapshot, meta
-    from locus.analysis.cli import _resolve, _resolve_address, _resolve_open
+    from locus.analysis.cli import _resolve_open
+    from locus.analysis.resolve import Refused, slice_address, slice_row
     from locus.evidence.hydrate import hydrate
     from locus.evidence.slices import materialize_slices
 
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     conn = connect(str(data_home(tmp_path) / "events.db"))
     rid = "00000000001000-aaaa"
     for visitor in ("v1-alpha", "v2-beta"):
         hydrate(conn, visitor, [env(meta(1000), rid), env(full_snapshot(1001), rid)])
         materialize_slices(conn, visitor)
 
-    with pytest.raises(SystemExit) as refusal:
-        _resolve(conn, rid)
+    with pytest.raises(Refused) as refusal:
+        slice_row(conn, rid)
     assert f"v1-alpha/{rid}" in str(refusal.value) and f"v2-beta/{rid}" in str(
         refusal.value
     ), "the refusal ends with the qualified addresses, ready to paste"
 
-    assert _resolve(conn, f"v2-beta/{rid}")["visitor_id"] == "v2-beta"
+    assert slice_row(conn, f"v2-beta/{rid}")["visitor_id"] == "v2-beta"
 
-    with pytest.raises(SystemExit, match="no slice"):
-        _resolve(conn, f"v3-nobody/{rid}")
+    with pytest.raises(Refused, match="no slice"):
+        slice_row(conn, f"v3-nobody/{rid}")
 
     # The qualified base composes with a piece suffix: the '#' peels first,
     # so the address reaches the piece logic already resolved to one visitor.
-    with pytest.raises(SystemExit, match="route"):
-        _resolve_address(conn, f"v1-alpha/{rid}#1")
+    with pytest.raises(Refused, match="route"):
+        slice_address(conn, f"v1-alpha/{rid}#1")
     conn.close()
 
     argv = _resolve_open(["open", f"v1-alpha/{rid}"])
@@ -1330,7 +1332,8 @@ def test_analyze_derives_the_analysis_dir_from_occasion_and_subject(
         }
 
     monkeypatch.setattr("locus.analysis.engine.run_analysis", fake_analysis)
-    before = datetime.now(UTC).replace(microsecond=0)
+    serving_the_default_card(monkeypatch)
+    before = datetime.now(UTC)
     main(["analyze", rid, "what happened?", "--run"])
 
     out = seen["out_dir"]
@@ -1349,16 +1352,58 @@ def test_analyze_derives_the_analysis_dir_from_occasion_and_subject(
     )
     disambiguator = rid.rpartition("-")[2]
     match = re.fullmatch(
-        r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)_"
+        r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{6}Z)_"
         + re.escape(f"{rows[0]['visitor_id']}-{disambiguator}"),
         out.name,
     )
     assert match, f"occasion-first, subject after: {out.name}"
-    stamp = datetime.strptime(match.group(1), "%Y-%m-%dT%H-%M-%SZ").replace(tzinfo=UTC)
+    stamp = datetime.strptime(match.group(1), "%Y-%m-%dT%H-%M-%S-%fZ").replace(
+        tzinfo=UTC
+    )
     assert stamp >= before, "the occasion is minted UTC, at invocation"
 
     with pytest.raises(SystemExit):
         main(["analyze", rid, "what happened?", "--out", "somewhere"])
+
+
+def serving_the_default_card(monkeypatch):
+    """The default card's server answers, serving the card's model with nothing in line."""
+    from locus.analysis.model import openai_compat
+    from locus.analysis.model.cards import declared_card
+
+    model = declared_card(LOCAL_CARD)["model"]
+    monkeypatch.setattr(
+        openai_compat,
+        "server_health",
+        lambda base_url: {
+            "loaded_model": model,
+            "admission": {"running": 0, "waiting": 0},
+        },
+    )
+
+
+def test_a_run_with_no_server_is_refused_before_it_has_a_home(
+    tmp_path, capsys, monkeypatch
+):
+    """A local card's run asks its server first: with none answering, or one serving another model, the run is refused in its own words before anything renders, leaving nothing in analyses/."""
+    _db, _conn, rows = loaded_fixture_db(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit) as refusal:
+        main(["analyze", rows[0]["recorder_slice"], "what happened?", "--run"])
+    assert "no server answers" in str(refusal.value)
+    said = capsys.readouterr()
+    assert not [line for line in said.out.splitlines() if line.startswith("started ")]
+    assert not (data_home(tmp_path) / "analyses").exists()
+
+    from locus.analysis.model import openai_compat
+
+    monkeypatch.setattr(
+        openai_compat,
+        "server_health",
+        lambda base_url: {"loaded_model": "another/model", "admission": {}},
+    )
+    with pytest.raises(SystemExit, match="serves another/model"):
+        main(["analyze", rows[0]["recorder_slice"], "what happened?", "--run"])
+    assert not (data_home(tmp_path) / "analyses").exists()
 
 
 def test_a_capped_deployment_refuses_a_run_before_it_has_a_home(
@@ -1399,6 +1444,7 @@ def test_a_multi_slice_analysis_subject_counts_its_extras(
         }
 
     monkeypatch.setattr("locus.analysis.engine.run_analysis", fake_analysis)
+    serving_the_default_card(monkeypatch)
     main(
         [
             "analyze",
@@ -1492,7 +1538,7 @@ def test_a_load_derives_sessions_under_the_shipped_definition(
     store = FakeStore({key: chunk_blob(rid, stream)})
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     db = str(data_home(tmp_path) / "events.db")
 
     main(["load"])
@@ -1552,7 +1598,7 @@ def test_a_load_holds_the_db_to_the_declared_retention_horizon(
     store = FakeStore(blobs)
     monkeypatch.setattr("locus.evidence.store.store_for", lambda url: store)
     monkeypatch.setattr("locus.evidence.deployment.bucket", lambda: "b")
-    monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: tmp_path)
+    deploy_at(monkeypatch, tmp_path)
     db = data_home(tmp_path) / "events.db"
     reach = (
         datetime.now(UTC).date()

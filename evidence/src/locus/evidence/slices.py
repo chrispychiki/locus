@@ -29,6 +29,7 @@ from .assets import script
 from .db import CANONICAL_ORDER, SLICE_FACTS
 from .hydrate import on_canonical_clock, raw_event
 from .kinds import Kind
+from .refusal import Refused
 from .rrweb_constants import EventType, IncrementalSource
 
 ORPHAN_REASON = "no covering FullSnapshot after Meta"
@@ -307,7 +308,7 @@ def opened_a_page(conn: sqlite3.Connection, slice_row) -> bool:
 
 def require_bun() -> None:
     if shutil.which("bun") is None:
-        raise SystemExit(
+        raise Refused(
             "no bun on PATH: the distillation pass, the rescue gate, the store "
             "integrity check, and reading whether the derived surfaces are "
             "current all run on bun. Install it from "

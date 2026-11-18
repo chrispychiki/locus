@@ -39,6 +39,8 @@ import time
 import uuid
 from urllib.parse import urlparse
 
+from locus.evidence.refusal import Refused
+
 from . import require_extra
 from .paths import PIDFILE
 
@@ -862,6 +864,14 @@ FAMILY_PATCHES = {"qwen3": install_qwen3, "gemma4": install_gemma4}
 
 
 def main() -> None:
+    """The server's entry point: a refusal from anywhere below ends the boot with its message as the exit message."""
+    try:
+        _boot()
+    except Refused as refusal:
+        raise SystemExit(str(refusal)) from None
+
+
+def _boot() -> None:
     require_extra("mlx.core", "mlx_vlm", "uvicorn", "pillow_heif")
     install_log_handler()
     from locus.analysis.model.cards import OPENAI_COMPATIBLE, load_card, models_speaking
