@@ -923,3 +923,152 @@ def test_an_opening_seek_waits_for_the_page_to_lay_out_before_its_scrolls_apply(
 
     assert not errors
     assert first == 1500
+
+
+def test_the_page_finishes_loading_once_its_replay_is_built(tmp_path):
+    # rrweb opens the replayed document with document.open() and never closes it, so a
+    # replay built while its page is still loading keeps the page loading forever: the tab's
+    # spinner and stop button over a finished replay. The slow image holds this page's load
+    # open, so a mount that built at once would always keep it loading. The mount builds once
+    # the page has loaded, and the replay renders the same: the snapshot's standards mode,
+    # its stylesheet applied.
+    import http.server
+    import threading
+    import time
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            delay, body, kind = {
+                "/hold.png": (
+                    1.5,
+                    tall_png(tmp_path / "hold.png", 1).read_bytes(),
+                    "image/png",
+                ),
+                "/page.css": (0.5, b"p { color: rgb(1, 2, 3) }", "text/css"),
+            }[self.path]
+            time.sleep(delay)
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_address[1]}"
+
+    snapshot = page_snapshot(1001)
+    head = snapshot["data"]["node"]["childNodes"][0]["childNodes"][0]
+    head["childNodes"].append(
+        {
+            "type": NodeType.Element,
+            "tagName": "link",
+            "id": 12,
+            "attributes": {"rel": "stylesheet", "href": f"{origin}/page.css"},
+            "childNodes": [],
+        }
+    )
+    conn, ids = synthetic_page(tmp_path, [meta(1000), snapshot])
+    payload = materialize(conn, tmp_path, rows_for(conn, ids))["payload"]
+    page_path = tmp_path / "held.html"
+    page_path.write_text(f"""<!DOCTYPE html>
+<html>
+  <head>
+    <script src="./locus-replay.js"></script>
+    <script src="./{payload.name}"></script>
+  </head>
+  <body>
+    <img src="{origin}/hold.png">
+    <div id="p" style="height: 100vh"></div>
+    <script>LocusReplay.mount(document.getElementById('p'), LOCUS_REPLAYS[0])</script>
+  </body>
+</html>
+""")
+    replayed = (
+        "() => { const d = document.querySelector('.rr-player iframe').contentDocument;"
+        " return [d.compatMode, getComputedStyle(d.querySelector('p')).color]; }"
+    )
+
+    try:
+        with opened(page_path) as (page, errors):
+            page.wait_for_function("document.readyState === 'complete'", timeout=10_000)
+            page.wait_for_function(
+                f"({replayed})()[1] === 'rgb(1, 2, 3)'", timeout=5_000
+            )
+            state = page.evaluate(replayed)
+    finally:
+        server.shutdown()
+
+    assert not errors
+    assert state == ["CSS1Compat", "rgb(1, 2, 3)"]
+
+
+def test_a_seek_given_while_an_earlier_one_waits_gets_a_player_of_its_own(tmp_path):
+    # Two seeks given before the page has loaded both wait on the mount's first player.
+    # Moving that player for the first and then again for the second would show the second
+    # moment by way of the first; the second gets a fresh player, and the first moves none.
+    import http.server
+    import threading
+    import time
+
+    png = tall_png(tmp_path / "hold.png", 1).read_bytes()
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            time.sleep(1.5)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png)))
+            self.end_headers()
+            self.wfile.write(png)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conn, ids = synthetic_page(
+        tmp_path, [meta(1000), page_snapshot(1001), text_mutation(2000, 5, "goodbye")]
+    )
+    payload = materialize(conn, tmp_path, rows_for(conn, ids))["payload"]
+    page_path = tmp_path / "twice.html"
+    page_path.write_text(f"""<!DOCTYPE html>
+<html>
+  <head>
+    <script src="./locus-replay.js"></script>
+    <script src="./{payload.name}"></script>
+  </head>
+  <body>
+    <img src="http://127.0.0.1:{server.server_address[1]}/hold.png">
+    <div id="p" style="height: 100vh"></div>
+    <script>
+      const target = document.getElementById('p');
+      window.built = [];
+      new MutationObserver((changes) => changes.forEach((c) => c.addedNodes.forEach((n) => {{
+        if (n.classList && n.classList.contains('rr-player')) window.built.push(n);
+      }}))).observe(target, {{ childList: true, subtree: true }});
+      LocusReplay.mount(target, LOCUS_REPLAYS[0]);
+      locus.seek(2000);
+      locus.seek(1500);
+    </script>
+  </body>
+</html>
+""")
+
+    try:
+        with opened(page_path) as (page, errors):
+            page.evaluate("() => locus.moved")
+            shown = page.evaluate(BODY)
+            built = page.evaluate(
+                "() => window.built.map((n) => n.isConnected && n === "
+                "document.querySelector('.rr-player'))"
+            )
+    finally:
+        server.shutdown()
+
+    assert not errors
+    assert "hello" in shown and "goodbye" not in shown
+    assert built == [False, True]

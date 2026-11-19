@@ -247,8 +247,9 @@ def _flag(rest: list[str], name: str) -> str | None:
 # render.py's own rule: they belong to file:// replay harnesses, and these windows drive
 # live origins.
 # How long an open waits for a replay page's opening seek to settle before failing it:
-# the wait is the snapshot page's fonts and images arriving, so it is bounded the way
-# every other navigation wait in this driver is, at the browser's own default patience.
+# the wait is the page's own load and then its snapshot page's fonts and images, so it is
+# bounded the way every other navigation wait in this driver is, at the browser's own
+# default patience.
 LANDING_MS = 30_000
 
 CHROME_ARGS = [
@@ -699,8 +700,8 @@ class Driver:
         if not rest:
             raise ValueError("open needs a URL or a path")
         url = target_url(rest[0])
-        # domcontentloaded, never load: a replay page fetches the recording's images and
-        # fonts live, and one dead resource would hold the load event past any timeout.
+        # domcontentloaded, never load: one dead resource on a live site would hold the load
+        # event past any timeout.
         if wid is None:
             # A window already holds this page. Which window the agent means — that one,
             # a second one, or none — is the agent's to say and nothing here can know it,
@@ -719,8 +720,8 @@ class Driver:
                 )
         if wid is None:
             page = self._new_window(url)
-            self._landed(page)
             wid = self._adopt(page)
+            self._landed(page, wid)
             # A new window lands behind everything the operator has up, so the reply says
             # what makes it theirs to see — an agent otherwise builds a page nobody was shown.
             return (
@@ -738,24 +739,29 @@ class Driver:
                 page.reload(wait_until="domcontentloaded")
             else:
                 page.goto(url, wait_until="domcontentloaded")
-            self._landed(page)
+            self._landed(page, wid)
         return f"[{wid}] {page.url} — {page.title()}"
 
-    def _landed(self, page) -> None:
-        """A replay page's opening seek moves once its players' pages are laid out, after the document has parsed; the page exposes that movement as `window.locus.moved`, and an open reports landed only once it has — a screenshot taken on the reply would otherwise show the frame from before the seek. Any other page has nothing pending. The wait is bounded: commands are served one at a time, so a seek that never settles would hold every agent's browser; past the bound the open fails naming it, the window left as the page stands."""
-        unsettled = page.evaluate(
+    def _landed(self, page, wid: str) -> None:
+        """A replay page's opening seek moves once the page has loaded and its players' pages are laid out; the page exposes that movement as `window.locus.moved`, and an open reports landed only once it has — a screenshot taken on the reply would otherwise show the frame from before the seek. Any other page has nothing pending. The wait is bounded: commands are served one at a time, so a seek that never settles would hold every agent's browser; past the bound the open fails naming it, the window left as the page stands, and the seek still lands whenever the page gets there — `wait` waits for it."""
+        if self._seek_pending(page, LANDING_MS):
+            raise ValueError(
+                f"the replay's opening seek did not settle within {LANDING_MS // 1000}s — "
+                "the page is still loading or its snapshot page is still waiting on fonts or "
+                f"images; the window is open as {wid} and shows the page as far as it has "
+                f"loaded, and `wait {wid}` waits for the seek to land"
+            )
+
+    @staticmethod
+    def _seek_pending(page, ms: float) -> bool:
+        """Whether the page's latest replay seek is still unsettled after waiting up to ms for it; a page with no replay has none."""
+        return page.evaluate(
             "(ms) => (window.locus && window.locus.moved) ? Promise.race(["
             "  window.locus.moved.then(() => false),"
             "  new Promise((r) => setTimeout(() => r(true), ms)),"
             "]) : false",
-            LANDING_MS,
+            ms,
         )
-        if unsettled:
-            raise ValueError(
-                f"the replay's opening seek did not settle within {LANDING_MS // 1000}s — "
-                "its snapshot page is still waiting on fonts or images; the window is open "
-                "and shows the page as far as it has loaded"
-            )
 
     def cmd_read(self, rest: list[str]) -> str:
         tab, page = self._win(rest)
@@ -849,8 +855,13 @@ class Driver:
             return f"[{tab}] {text!r} is on the page"
         from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
+        start = time.monotonic()
+        if self._seek_pending(page, seconds * 1000):
+            return f"[{tab}] the replay's seek has not landed within {seconds:g}s — the page stands as it is"
+        left = seconds - (time.monotonic() - start)
         try:
-            page.wait_for_load_state("networkidle", timeout=seconds * 1000)
+            # Playwright reads a timeout of 0 as no timeout at all.
+            page.wait_for_load_state("networkidle", timeout=max(left * 1000, 1))
             return f"[{tab}] network went quiet"
         except PlaywrightTimeout:
             return f"[{tab}] network never went quiet within {seconds:g}s — the page stands as it is"

@@ -589,9 +589,9 @@ def test_a_daemon_on_stale_code_reboots_and_the_windows_survive_under_their_ids(
 def test_opening_a_replay_at_a_moment_lands_only_once_the_seek_has_moved(
     home, tmp_path
 ):
-    # The component moves an opening seek once its players' pages are laid out, after
-    # the document has parsed. An open that returned at parse time would hand the agent
-    # the frame from before the seek; the reply waits for the movement.
+    # The component moves an opening seek once the page has loaded and its players' pages
+    # are laid out. An open that returned at parse time would hand the agent the frame
+    # from before the seek; the reply waits for the movement.
     from test_replay import (
         BODY,
         compose,
@@ -615,6 +615,69 @@ def test_opening_a_replay_at_a_moment_lands_only_once_the_seek_has_moved(
     assert code == 0, err
     _, out, _ = browse(home, ["eval", w, BODY[6:]])
     assert "hello" in out and "goodbye" not in out
+
+
+def test_a_bare_wait_on_a_replay_waits_for_its_seek_to_land(home, tmp_path):
+    # A replay builds its players only once its page has loaded, so a page still loading
+    # holds a seek back; a bare wait is how an agent waits for it.
+    import http.server
+    import threading
+
+    from test_replay import (
+        BODY,
+        compose,
+        meta,
+        page_snapshot,
+        synthetic_page,
+        tall_png,
+        text_mutation,
+    )
+
+    png = tall_png(tmp_path / "hold.png", 1).read_bytes()
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            time.sleep(5)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png)))
+            self.end_headers()
+            self.wfile.write(png)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conn, ids = synthetic_page(
+        tmp_path, [meta(1000), page_snapshot(1001), text_mutation(2000, 5, "goodbye")]
+    )
+    page_path = compose(tmp_path, conn, ids)
+    page_path.write_text(
+        page_path.read_text().replace(
+            "<body>",
+            f'<body><img src="http://127.0.0.1:{server.server_address[1]}/hold.png">',
+            1,
+        )
+    )
+
+    try:
+        code, out, err = browse(home, ["open", str(page_path)])
+        assert code == 0, err
+        w = win_of(out)
+        code, out, err = browse(home, ["eval", w, "(window.locus.seek(2000), 1)"])
+        assert code == 0, err
+        _, out, _ = browse(home, ["eval", w, "window.locus.player === null"])
+        assert "true" in out
+        _, out, _ = browse(home, ["wait", w, "--seconds", "1"])
+        assert "seek has not landed within 1s" in out
+        code, out, err = browse(home, ["wait", w, "--seconds", "20"])
+        assert code == 0, err
+        assert "network went quiet" in out
+        _, out, _ = browse(home, ["eval", w, BODY[6:]])
+        assert "goodbye" in out
+    finally:
+        server.shutdown()
 
 
 def test_an_unknown_verb_on_a_fresh_daemon_leaves_the_browsers_windows_alone(

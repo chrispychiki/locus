@@ -27,12 +27,15 @@
 // first captured — is refused with an error naming the mount and what it can show.
 // Seeking several mounts is one request: every mount is checked first, and one refusal
 // refuses the whole seek before any mount moves. A seek shows the moment and nothing of
-// the route to it: a player that has been played or seeked before is replaced by a fresh
-// one opened at the moment, so the mount's player is whichever is current. A player is
-// built, its snapshot page's fonts and images are waited for, and only then is it moved to
-// the moment, so the recorded scrolls land on a laid-out page; the animations and transitions
-// the move sets off are finished, so the moment shows their end states — a seek is checked
-// at once and refused at once, and moves once the page is ready.
+// the route to it: a player that has been played or seeked before, or that an earlier seek
+// still waits on, is replaced by a fresh one opened at the moment, and only the latest of
+// a mount's seeks moves a player, so the mount's player is whichever is current. A mount's
+// first player is built once the page it is mounted on has loaded, and the mount has none
+// before.
+// A player is built, its snapshot page's fonts and images are waited for, and only then is
+// it moved to the moment, so the recorded scrolls land on a laid-out page; the animations
+// and transitions the move sets off are finished, so the moment shows their end states — a
+// seek is checked at once and refused at once, and moves once the page is ready.
 //
 // The page's URL fragment addresses the clock: #t=<epoch-ms> opens paused at that
 // moment, #t=<start>-<end> additionally marks the range on the timeline and pauses
@@ -42,10 +45,11 @@
 // page's own. The opening fragment is applied once the document has finished parsing,
 // to every mount up by then, so a refusal is one error over a whole page; a hashchange
 // re-seeks in place, no reload. The drive surface for a scripting browser is
-// window.locus = { player, seek, moved }: the first mount's current player;
-// seek(startMs, endMs, names), which drives every mount or the named ones, throws a
-// refusal synchronously and returns a promise that settles once every mount has moved;
-// and moved, that promise for the latest seek, the opening fragment's included.
+// window.locus = { player, seek, moved }: the first mount's current player, null until the
+// page has loaded; seek(startMs, endMs, names), which drives every mount or the named ones,
+// throws a refusal synchronously and returns a promise that settles once every mount has
+// moved or a later seek has taken it over; and moved, that promise for the latest seek, the
+// opening fragment's included.
 // mount() sizes the player to its target's box (falling back to the viewport) and returns
 // { name, player, seek, replay } for per-mount control.
 (() => {
@@ -61,6 +65,10 @@
 	const mounts = [];
 	// The latest seek's movement — resolved once every mount it addressed has moved.
 	let moved = Promise.resolve([]);
+	const pageLoaded = new Promise((loaded) => {
+		if (document.readyState === "complete") loaded();
+		else addEventListener("load", () => loaded(), { once: true });
+	});
 
 	const FRAGMENT_GRAMMAR =
 		"#t=<epoch-ms> or #t=<start>-<end>, then &m=<mount> any number of times";
@@ -144,11 +152,14 @@
 		band.className = "locus-range";
 		let rangeEndOffset = null;
 		let player = null;
-		// A player is pristine until anything moves it — a seek, the controller, playback.
-		// Only a pristine player shows a moment as a fresh one would; any other is replaced.
-		let pristine = false;
-		// The player's snapshot page built and its fonts and images settled.
-		let ready = null;
+		// A player is pristine until a seek is aimed at it or anything else moves it — the
+		// controller, playback. Only a pristine player shows a moment as a fresh one would; any
+		// other is replaced.
+		let pristine = true;
+		// The current player, once its snapshot page is built and its fonts and images settled.
+		let ready;
+		// How many seeks this mount has been given; only the latest moves a player.
+		let issued = 0;
 
 		// rrweb writes into the events it is given — a mutation it applies twice keeps only
 		// the removes still in its mirror, on the event object itself — so every player
@@ -175,11 +186,6 @@
 					insertStyleRules: LocusSeek.STYLE_RULES,
 				},
 			});
-			// The replayer rebuilds the iframe document with document.open() and never issues the
-			// final close(), so the tab spinner runs over a fully rendered replay. Leave it: a
-			// close() issued after the rebuild strands stylesheet rules Chrome had already applied
-			// — a 200 KB <style> kept its early rules and lost its late ones, and only a re-parse
-			// of the element brought them back — so the spinner is the honest state.
 			p.addEventListener("ui-update-current-time", (e) => {
 				pristine = false;
 				if (rangeEndOffset != null && e.payload >= rangeEndOffset) p.pause();
@@ -187,15 +193,24 @@
 			p.addEventListener("ui-update-player-state", () => {
 				pristine = false;
 			});
-			pristine = true;
+			player = p;
 			const replayer = p.getReplayer();
-			ready = new Promise((built) =>
+			return new Promise((built) =>
 				replayer.on("fullsnapshot-rebuilded", built),
-			).then(() => LocusSeek.settled(replayer.iframe.contentDocument));
-			return p;
+			)
+				.then(() => LocusSeek.settled(replayer.iframe.contentDocument))
+				.then(() => p);
 		}
-		player = build();
-		const totalMs = player.getMetaData().totalTime;
+		// rrweb builds the replay into a document it opens with document.open() and never
+		// closes, so that document never finishes loading, and a document opened while the page
+		// around it is still loading keeps the page loading with it: the tab's spinner and stop
+		// button run over a finished replay. The first player is built once the page has
+		// loaded. Ending the replayed document's loading breaks the replay instead: close()
+		// switches a document whose doctype was never parsed into quirks mode, restyling the
+		// replay, and stop() aborts it, and an aborted document ignores every later
+		// document.open(), which each snapshot after the first rebuilds through.
+		ready = pageLoaded.then(build);
+		const totalMs = endTs - startTs;
 
 		// Why this mount cannot honor the seek — the moment, or the range's end — or null.
 		function refusal(startMs, endMs) {
@@ -218,13 +233,16 @@
 			const why = refusal(startMs, endMs);
 			if (why) throw new Error(`LocusReplay: ${why}`);
 			if (!pristine) {
-				player.getReplayer().destroy();
-				player.$destroy();
-				player = build();
+				ready = ready.then((old) => {
+					old.getReplayer().destroy();
+					old.$destroy();
+					return build();
+				});
 			}
-			const own = player;
-			return ready.then(() => {
-				if (player !== own) return;
+			pristine = false;
+			const mine = ++issued;
+			return ready.then((own) => {
+				if (mine !== issued) return;
 				const s = startMs - startTs;
 				rangeEndOffset = endMs == null ? null : endMs - startTs;
 				const bar = target.querySelector(".rr-progress");
@@ -236,10 +254,10 @@
 					band.remove();
 				}
 				const offset = LocusSeek.offsetOf(startMs, startTs);
-				player.goto(offset, false);
-				const doc = player.getReplayer().iframe.contentDocument;
+				own.goto(offset, false);
+				const doc = own.getReplayer().iframe.contentDocument;
 				return LocusSeek.settled(doc).then(() => {
-					if (player !== own) return;
+					if (mine !== issued) return;
 					LocusSeek.finishAnimations(doc);
 				});
 			});

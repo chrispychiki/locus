@@ -42,7 +42,8 @@ recording is there to replay.
   select wN <ref> <option> | --css "sel" <option>      pick an option in a native <select>
   press wN <chord...>                  Enter Tab Escape ArrowDown, or chords like ctrl+Enter
   scroll wN [down|up|top|bottom|<px>] | scroll wN --to <ref> | --css "sel"
-  wait wN [--text <s>] [--seconds N]   until that text shows (default 15s); bare = network-quiet
+  wait wN [--text <s>] [--seconds N]   until that text shows (default 15s); bare = a replay's
+                                       seek landed, then network-quiet
   eval wN <js>                         run JS in the window's page, print the result
   screenshot wN [path | --out <path>] [--full]   PNG to that path (default data/browse/screenshots/),
                                        prints it
