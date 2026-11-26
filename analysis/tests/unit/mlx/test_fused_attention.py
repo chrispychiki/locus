@@ -62,7 +62,17 @@ class TestInstall:
 
 class TestFused:
     @pytest.mark.parametrize(
-        "q_len,k_len", [(2048, 2048), (2048, 16384), (300, 8492), (1, 8192)]
+        "q_len,k_len",
+        [
+            (2048, 2048),
+            (2048, 16384),
+            (300, 8492),
+            (1, 8192),
+            # Lengths at which mlx has no fused kernel for Qwen's heads, and the first past them.
+            (5, 4096),
+            (8, 4096),
+            (9, 4096),
+        ],
     )
     def test_matches_the_default_dispatch(self, q_len, k_len):
         q, k, v = qkv(q_len, k_len)

@@ -280,7 +280,7 @@ def test_streaming_emits_reasoning_then_content_then_usage():
 
 
 def test_prompt_token_accounting_is_stable_across_cache_hits(tmp_path):
-    """A repeat of an image request is served from the vision feature cache (MLX_VLM_VISION_CACHE_SIZE, keyed on the image path) — reported prompt_tokens must describe the request, not what the server skipped computing for it."""
+    """A repeat of an image request is served from the kept image features (mlx/image_features.py) — reported prompt_tokens must describe the request, not what the server skipped computing for it."""
     path = smiley_image(tmp_path, count=2, color="green")
     messages = [
         {

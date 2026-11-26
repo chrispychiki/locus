@@ -26,7 +26,7 @@ One prompt sets up a background sentry (use your harness's built-in scheduling i
 - `/loop every hour, score new sessions for frustration, in a structured log for easy aggregations later`
 - `/loop every monday, slack me a tldr of user activity past 7 days`
 
-To get findings, hop into the sentry's session and ask, or have it keep a log a fresh session can read. To be notified instead, give it a connector for the channel you want and ask.
+To get findings, hop into the sentry's session and ask, or have them keep a log a fresh session can read. To be notified instead, give them a connector for the channel you want and ask.
 
 Or just ask anything, whenever it occurs to you:
 - `where do mobile users drop off in checkout?`
@@ -74,7 +74,7 @@ Everything after capture runs on your machine, so your agent has to load recordi
 
 Your high-level directive gets decomposed by your agent into a set of analyses and their questions, based on complexity and scope. [`analysis/`](analysis/) — also home of the `locus` CLI — hands each one to the model as events, screenshots around user activity, recording facts, your website context, and the question; the model can ask to see more moments (their call, not a heuristic's). Every analysis is priced before it spends, and your spend caps are enforced on every billed call.
 
-I recommend Gemini for these low level analyses — a vibes-based prior, but I believe it has the best visual intelligence per dollar. That might change in a month, so the backend is swappable. Local models, unless you have a server rack at home, aren't a primary workhorse: ~30B models aren't ready for this yet (again, vibes), but they're a free way to see it all work end to end, and might suffice if your site and questions are simple enough.
+I recommend Gemini for these low level analyses — a vibes-based prior, but I believe Gemini has the best visual intelligence per dollar. That might change in a month, so the backend is swappable. Local models, unless you have a server rack at home, aren't a primary workhorse: ~30B models aren't ready for this yet (again, vibes), but they're a free way to see it all work end to end, and might suffice if your site and questions are simple enough.
 
 The output is a folder with the question, timestamp-cited answers, and the evidence. As they accumulate, this becomes a corpus about user behavior on your site over time that future agent sessions can peruse — synthesize high level findings from it, or dig all the way into the replay to see the evidence for a specific claim yourself.
 
@@ -86,7 +86,7 @@ Everything after capture lives in your clone — the db, the analyses, what your
 
 Costs are per use since you're directly billing with CF/Gemini. Inference costs will likely dominate total spend.
 
-Your agent needs to be a strong model; I wouldn't use anything weaker than Claude Opus 5.5 or GPT-6.1 Sol. Every website and every operator is different, and no configurable layer covers every case, so beyond orchestrating analyses and reading your intent it will sometimes have to change the business logic itself. That takes the highest discernment available.
+Your agent needs to be a strong model; I wouldn't use anything weaker than Claude Opus 5.5 or GPT-6.2 Sol. Every website and every operator is different, and no configurable layer covers every case, so beyond orchestrating analyses and reading your intent they will sometimes have to change the business logic themselves. That takes the highest discernment available.
 
 And no matter how smart your agent is, you cannot abdicate responsibility. Some information only lives in your head, and it's on you to bake it into the website context and business logic. Set up evals. Tune your prompts. Review every tweak your agent makes. Don't treat models as fungible, even point releases: recheck prompts and context when anything changes, and spot check findings. Product decisions you make on what your agent delivers are yours.
 

@@ -324,7 +324,9 @@ test("a field's value keeps its line structure on one line, cut on the raw text 
 	const paste = `${"p".repeat(VALUE_CAP - 5)}\n\n\n\n\n\n\n\n\n\n`;
 	mirror.applyInput({ id: 2, text: paste, isChecked: false });
 	const md = projectMarkdown(mirror, 1);
-	expect(md).toContain(`value="${"p".repeat(VALUE_CAP - 5)}\\n\\n\\n\\n…" (first ${VALUE_CAP - 1} of ${paste.length} chars)`);
+	expect(md).toContain(
+		`value="${"p".repeat(VALUE_CAP - 5)}\\n\\n\\n\\n…" (first ${VALUE_CAP - 1} of ${paste.length} chars)`,
+	);
 });
 
 test("a textarea's recorded text is its API value: newlines normalized to LF, as an Input reports them", () => {

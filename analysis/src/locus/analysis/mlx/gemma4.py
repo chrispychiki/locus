@@ -1,10 +1,12 @@
 """Gemma 4 on the upstream server: an image-dense conversation prefilled in bounded chunks under the masks Google's reference uses, each image encoded at the size the client sent, the canonical chat template, and thoughts returned without the channel's header.
 
-- **Image prompts prefill in chunks.** Gemma 4 attends bidirectionally within each image on its sliding layers, so a chunk boundary inside an image would hide the image's later tokens from its earlier ones. Upstream's `chunked_prefill_policy` therefore prefills any prompt carrying an image in one forward pass, with its masks materialized at prompt x prompt and its attention scores with them: measured here, image prompts of 5k, 11k and 16k tokens peak at 25, 30 and 37 GB, about 20 of it the weights, where chunked, the same screenshots peak 24 GB at 14k tokens and 28 GB at 109k. `install_image_aligned_prefill` keeps chunking on for an image prompt while a `PromptProcessingBatch` is built (the one prefill loop the continuous-batching backend runs) and ends each of its chunks at an image boundary, so no image straddles a chunk and every key of an image is among the chunk's own keys; every other loop that consults the policy, and a draft-model request, keep upstream's unchunked prefill. Upstream applies the image overlay only to a square mask, so the patch applies it to a chunk prefilled against cached keys too. It raises instead of prefilling wrongly when prompt_step would shorten a chunk to an APC checkpoint column inside an image, when the token types cannot be sliced to the chunk, or when the batch holds more than one row (upstream's batch sliding cache prefills a left-padded row wrongly when a chunk of several tokens follows a single-token one, which aligned chunks produce).
+- **Image prompts prefill in chunks.** Gemma 4 attends bidirectionally within each image on its sliding layers, so a chunk boundary inside an image would hide the image's later tokens from its earlier ones. Upstream's `chunked_prefill_policy` therefore prefills any prompt carrying an image in one forward pass, with its masks materialized at prompt x prompt and its attention scores with them, memory that grows with the square of the prompt. `install_image_aligned_prefill` keeps chunking on for an image prompt while a `PromptProcessingBatch` is built (the one prefill loop the continuous-batching backend runs) and ends each of its chunks at an image boundary, so no image straddles a chunk and every key of an image is among the chunk's own keys; every other loop that consults the policy, and a draft-model request, keep upstream's unchunked prefill. Upstream applies the image overlay only to a square mask, so the patch applies it to a chunk prefilled against cached keys too. It raises instead of prefilling wrongly when a chunk would have to end inside an image, when the token types cannot be sliced to the chunk, or when the batch holds more than one row (upstream's batch sliding cache prefills a left-padded row wrongly when a chunk of several tokens follows a single-token one, which aligned chunks produce).
+- **No chunk is shorter than the prefill step.** mlx reads a full-attention layer's chunk (head size 512) without materializing its whole score table only from 1,024 queries on GPUs without neural accelerators (its blocked pass, which holds 256 of the chunk's query rows at a time: 2 GiB at 16 query heads and a full context) and, on GPUs with them, once query heads × ⌈queries / 32⌉ reaches 1,024 (its fused kernel: 2,017 queries at 16 query heads, 4,065 at 8); a shorter chunk materializes the whole table, chunk × context × query heads in bfloat16, 8 GiB for 1,023 queries at 16 heads and a full context. Upstream's last chunk is whatever is left over, and ending a chunk at an image boundary by moving it back would shorten it below the step. `chunk_end` instead moves a boundary that would cut an image forward to the image's end and folds a remainder shorter than the step into the chunk before it, for every prompt the batch prefills, with images or without, so every chunk but a prompt's only one is at least the step: upstream's 2,048, raised by `prefill_step` for a model whose query heads put either threshold above it, so every chunk clears both. A held conversation's points (held_turns.py) end chunks as a prompt's end does, chosen at least a step apart and outside every image, so the chunks before each are aligned and folded the same way; after a conversation's end, its generation prompt, a few tokens, is a chunk of its own, whose scores against the whole context are a few tokens' worth. The longest chunk is under two steps plus an image, and the sliding layers score it against the window and itself alone, about 1 GiB at 5,200 tokens and 16 query heads.
 - **The image overlay belongs to the sliding layers, within their window.** Google's reference keeps the full-attention layers causal through an image and composes the sliding mask as the window AND (causal OR same image), the window bounding distance in both directions. Upstream's `_make_masks` puts the overlay on the full-attention layers too and drops its window bound. The patched builder follows the reference, which also leaves the full-attention layers on mlx's causal mask, the one its fused kernel takes.
 - **An image is encoded at the size it was sent.** Upstream resizes every image to fill one budget, the processor config's `max_soft_tokens` (280), so a screenshot drawn at a smaller or larger kind's size is scaled to 280 tokens. `install_processor_contract` raises the budget to the largest Gemma 4 was trained at (1120) and scales an image up only where a side is shorter than one cell of its grid, so an image on the processor's grid within that budget is encoded as sent and the token count is the geometry's (budget.image_geometry).
-- **A request's images encode in bounded chunks.** Upstream encodes all of a request's images as one graph, so the encode's transient grows with their total pixels. `install_vision_encode_chunking` encodes them in contiguous groups of at most the processor's pixel limit, each materialized before the next, with the same output.
-- **The checkpoint carries a stale chat template.** mlx-community's conversion ships an older template; Google's canonical template fixes tool-calling loops, turn closures, and thinking order, and the stale one has the model continue bare after a tool reply, where it echoes the prompt and emits stray tool-call markers. Every gemma4 processor the server loads renders with the canonical template at a pinned revision, refused on any other content, with two repairs, each to the format Google's own formatter (the `dialog` package the gemma library samples through) writes: a system message's content list renders as the string its parts concatenate to (the template follows every part with a space), and a replayed thought is closed directly after its last character (the template adds a newline, which the model then imitates at its next close).
+- **Each image is encoded alone, and one the server has already encoded is not encoded again.** Upstream encodes all of a request's images as one graph, so the encode's transient grows with their total pixels, and its feature cache keys the whole set, so a conversation's next turn encodes every image again. `install_image_features` encodes each image by itself, materialized before the next, and keeps what it encodes, up to one context of image tokens (image_features.py), with the same output.
+- **Image features are placed by a scatter, not by a count over every element.** Gemma 4's masked_scatter indexes the features with int32 running counts over every element of the prompt's embeddings, 12 bytes an element whatever the prompt holds; `install_image_scatter` places them with upstream's Gemma 3 masked_scatter instead, the same bits from a transient that grows with the image tokens alone.
+- **The checkpoint carries a stale chat template.** mlx-community's conversion ships an older template; Google's canonical template fixes tool-calling loops, turn closures, and thinking order, and the stale one has the model continue bare after a tool reply, where it echoes the prompt and emits stray tool-call markers. Every gemma4 processor the server loads renders with the canonical template at a pinned revision, refused on any other content, with three repairs, each to the format Google's own formatter (the `dialog` package the gemma library samples through) writes: a system message's content list renders as the string its parts concatenate to (the template follows every part with a space), a replayed thought is closed directly after its last character (the template adds a newline, which the model then imitates at its next close), and an assistant message's text renders before its tool calls, where the model wrote it (the template renders it after the tool replies and closes the turn there, so the model's next turn opens on a thought channel with no turn around it).
 - **The canonical template moves a tool reply's images after its text.** It renders the reply's text in the reply block's quoted string and every image after the block's close, so screenshots sent each under a line naming its moment reach the model as all the lines, then all the screenshots: measured here on a reply of 24, the model gave 6 to 14 of them the wrong moment in seven of nine runs. The served template renders the parts in the order sent, each image's marker inside the quoted string where the image was sent, and in nine runs the model misplaced none. Google's formatter writes tool replies as text alone, so there is no reference layout to follow.
 - **Returned thinking begins with the channel's name.** The thinking budget and the thinking-aware grammar match single tokens, so the card's `thinking_markers` set the channel's own delimiters (`<|channel>` / `<channel|>`). Upstream's reasoning split tries that configured pair before its built-in `("<|channel>thought", "<channel|>")`, so every returned thought begins with `thought`, and replayed it renders the header twice. `install_reasoning_markers` drops a configured pair that a built-in pair refines, so the split removes the whole header; its whole-text cleanup, which also strips a leading `thought` after the built-in marker, is replaced by one that removes only the marker, since the canonical template opens the channel with its whole header and the text left is the thought itself.
 
@@ -17,8 +19,8 @@ import threading
 import numpy as np
 from locus.evidence.refusal import Refused
 
+from .image_features import KeptFeatures, image_key
 from .patching import expect_source, refuse
-from .vision_chunking import image_groups
 
 logger = logging.getLogger("locus.analysis.mlx.gemma4")
 
@@ -35,7 +37,7 @@ EXPECTED_MAKE_MASKS_SHA256 = (
     "193a8b64e571163717f771b4ff8d36e40d50817aee4527956892dcd6ac845e6c"
 )
 EXPECTED_PROMPT_STEP_SHA256 = (
-    "1df03cd4cb08d3132aca58b44b4a2a40d268851582a7b0edc58713d9dab03a40"
+    "5ad9715dbba6bf117db967a1c8fddfb2f5159f79c10f8287deea0072eb656f42"
 )
 EXPECTED_BATCH_INIT_SHA256 = (
     "7ff5403e3d4852a0ef0021f0ea6050755bf73e7d4143478e6c7c8f1e885526fa"
@@ -122,11 +124,75 @@ TOOL_PARTS_IN_ORDER = """\
                             {%- endfor -%}
                             {{- format_tool_response_block(ns_tname.name, ns_txt.s) -}}"""
 
+# A message's content, as the template captures it.
+CAPTURED_CONTENT = """\
+            {%- set captured_content -%}
+            {%- if message.get('content') is string -%}
+                {%- if role == 'model' -%}
+                    {{- strip_thinking(message['content']) -}}
+                {%- else -%}
+                    {{- message['content'] | trim -}}
+                {%- endif -%}
+            {%- elif message.get('content') is sequence -%}
+                {%- for item in message['content'] -%}
+                    {%- if item.get('type') == 'text' -%}
+                        {%- if role == 'model' -%}
+                            {{- strip_thinking(item['text']) -}}
+                        {%- else -%}
+                            {{- item['text'] | trim -}}
+                        {%- endif -%}
+                    {%- elif item.get('type') in ['image', 'image_url'] -%}
+                        {{- '<|image|>' -}}
+                    {%- elif item.get('type') in ['audio', 'input_audio'] -%}
+                        {{- '<|audio|>' -}}
+                    {%- elif item.get('type') == 'video' -%}
+                        {{- '<|video|>' -}}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- endset -%}"""
+
+# Every message's content rendered after its tool calls and the tool replies that follow them,
+# and counted toward closing the turn.
+CONTENT_AFTER_REPLIES = (
+    CAPTURED_CONTENT
+    + """
+
+            {{- captured_content -}}
+            {%- set has_content = captured_content | trim | length > 0 -%}"""
+)
+
+# A tool-calling assistant message's content was rendered before its calls; any other message's
+# renders here as before.
+CONTENT_HELD_FOR_ITS_PLACE = """\
+            {%- if not content_before_calls -%}
+                {{- captured_content -}}
+            {%- endif -%}
+            {%- set has_content = not content_before_calls and captured_content | trim | length > 0 -%}"""
+
+TOOL_CALLS_OPEN = """\
+            {%- if message.get('tool_calls') -%}"""
+
+# A Chat Completions assistant message's content is the text the model wrote before its calls,
+# so it renders there. A message carrying its replies in `tool_responses` keeps the template's
+# order: its content is what the model wrote after them.
+CONTENT_BEFORE_CALLS = (
+    CAPTURED_CONTENT
+    + """
+            {%- set content_before_calls = message.get('tool_calls') and not message.get('tool_responses') -%}
+            {%- if content_before_calls -%}
+                {{- captured_content -}}
+            {%- endif -%}
+"""
+    + TOOL_CALLS_OPEN
+)
+
 PREFILL_OWES = (
     "Re-read the policy, the overlay, the mask builder, the batch constructor, and prompt_step "
     "together — the overlay belongs to the sliding layers alone and within their window, "
     "chunking under it is exact only while no chunk boundary falls inside an image and the "
-    "overlay covers a chunk's own keys, and only prompt_step aligns its chunks — then "
+    "overlay covers a chunk's own keys, and only prompt_step aligns its chunks and holds "
+    "them to the step, by the chunk length it reads from prefill_step_size — then "
     "re-validate and re-pin (analysis/src/locus/analysis/mlx/gemma4.py)."
 )
 
@@ -146,19 +212,30 @@ def cuts_an_image(vision: np.ndarray, k: int) -> bool:
     return 0 < k < vision.shape[1] and bool(np.any(vision[:, k - 1] & vision[:, k]))
 
 
-def aligned_chunk_end(vision: np.ndarray, n: int, limit: int) -> int:
-    """The chunk length to prefill: n, moved back to the start of any image it would cut, or — when an image longer than n starts the chunk — forward to that image's end. limit is the most a chunk may take."""
-    k = n
-    while cuts_an_image(vision, k):
-        k -= 1
-    if k > 0:
-        return k
-    k = n
-    while cuts_an_image(vision, k):
-        k += 1
-    if k > limit:
+def prefill_step(model: str, default: int) -> int:
+    """The prefill step for the Gemma 4 model `model` (a Hub repo or a local directory, its config fetched if need be): `default`, raised until a chunk of that length clears both of mlx's table-free routes for a full-attention layer at the model's query-head count — its blocked pass from 1,024 queries, and its fused kernel once query heads × ⌈queries / 32⌉ reaches 1,024."""
+    import json
+    from pathlib import Path
+
+    from mlx_vlm.utils import get_model_path
+
+    path = Path(get_model_path(model, allow_patterns=["config.json"]))
+    config = json.loads((path / "config.json").read_text())
+    heads = config.get("text_config", config)["num_attention_heads"]
+    return max(default, 1024, 32 * -(-1024 // heads))
+
+
+def chunk_end(vision: np.ndarray | None, step: int, limit: int) -> int:
+    """The chunk length to prefill: `step`, moved forward to the end of any image it would cut, and all of `limit` when what it would leave is shorter than `step`, so no chunk is shorter than the step but the only one before `limit`. limit is the most the chunk may take: up to the next point a held conversation ends a chunk at (held_turns.py), else the prompt still to prefill less its last token, which generation reads. vision is (rows, remaining) bool, True on image tokens, or None for a prompt without images."""
+    k = min(step, limit)
+    if vision is not None:
+        while k < limit and cuts_an_image(vision, k):
+            k += 1
+    if limit - k < step:
+        k = limit
+    if vision is not None and cuts_an_image(vision, k):
         raise RuntimeError(
-            f"an image runs to the end of the prompt ({vision.shape[1]} tokens left) — "
+            f"an image runs to the chunk's limit ({k} of {vision.shape[1]} tokens left) — "
             f"no chunk boundary outside it exists"
         )
     return k
@@ -280,7 +357,7 @@ def _make_masks(self, h, cache, mm_token_type_ids=None):
 
 
 def install_image_aligned_prefill() -> None:
-    """Keep gemma4's prefill chunked with images in the prompt, every chunk ending at an image boundary, under Google's mask composition; on drift, refuse to boot (patching.py)."""
+    """Keep gemma4's prefill chunked with images in the prompt, every chunk ending at an image boundary and none shorter than the step but a prompt's only one, under Google's mask composition; on drift, refuse to boot (patching.py)."""
     from mlx_vlm.generate import ar
     from mlx_vlm.models.gemma4 import language
 
@@ -331,7 +408,12 @@ def install_image_aligned_prefill() -> None:
     prompt_step = ar.PromptProcessingBatch.prompt_step
 
     def aligned_prompt_step(self) -> int:
-        if not bidirectional_vision(self.model) or not self.needs_processing():
+        step = self.prefill_step_size
+        if (
+            not bidirectional_vision(self.model)
+            or not self.needs_processing()
+            or step is None
+        ):
             return prompt_step(self)
         # The token types the mask builder reads: mm_token_type_ids, else token_type_ids.
         key = (
@@ -340,42 +422,36 @@ def install_image_aligned_prefill() -> None:
             else "token_type_ids"
         )
         types = self._prompt_kwargs.get(key)
-        if types is None:
-            return prompt_step(self)
-        types = np.array(types)
-        vision = (types == 1) | (types == 2)
-        if not vision.any():
-            return prompt_step(self)
-        if key not in self._prompt_length_aware_keys:
-            raise RuntimeError(
-                f"gemma4 prefill cannot slice the prompt's {key} {types.shape} to its "
-                f"chunks, so a chunk's images would attend causally"
-            )
-        if self._inputs_embeds.shape[0] > 1:
-            raise RuntimeError(
-                f"gemma4 prefill of {self._inputs_embeds.shape[0]} rows with images: "
-                f"upstream's batch sliding cache prefills a left-padded row wrongly when a "
-                f"chunk of several tokens follows a single-token one, which aligned chunks "
-                f"produce. Serve image prompts one row at a time."
-            )
-        step = self.prefill_step_size
+        vision = None
+        if types is not None:
+            types = np.array(types)
+            vision = (types == 1) | (types == 2)
+            if not vision.any():
+                vision = None
+        if vision is not None:
+            if key not in self._prompt_length_aware_keys:
+                raise RuntimeError(
+                    f"gemma4 prefill cannot slice the prompt's {key} {types.shape} to its "
+                    f"chunks, so a chunk's images would attend causally"
+                )
+            if self._inputs_embeds.shape[0] > 1:
+                raise RuntimeError(
+                    f"gemma4 prefill of {self._inputs_embeds.shape[0]} rows with images: "
+                    f"upstream's batch sliding cache prefills a left-padded row wrongly when a "
+                    f"chunk of several tokens follows a single-token one, which aligned chunks "
+                    f"produce. Serve image prompts one row at a time."
+                )
+        # prompt_step ends a chunk at the next checkpoint column (a held conversation's point,
+        # held_turns.py), so the chunks before it are aligned up to it. Its other shortening,
+        # to a right-padded row's end, never shortens a single row.
         limit = self._inputs_embeds.shape[1] - 1
-        n = min(step or self._inputs_embeds.shape[1], limit)
-        aligned = n if step is None else aligned_chunk_end(vision, n, limit)
-        # prompt_step shortens the chunk to the next APC checkpoint column. Its other
-        # shortening, to a right-padded row's end, never shortens a single row.
-        taken = aligned
+        n = min(step, limit)
         checkpoint = self._next_apc_checkpoint_column()
         if checkpoint is not None:
-            taken = min(aligned, checkpoint - self._processed_prompt_columns)
-        if cuts_an_image(vision, taken):
-            raise RuntimeError(
-                f"gemma4 prefill would end a chunk inside an image ({taken} of "
-                f"{vision.shape[1]} tokens left), where the image's later tokens are "
-                f"hidden from its earlier ones: the chunk was shortened to an APC "
-                f"checkpoint column. Serve image prompts with APC checkpoints off."
-            )
-        if step is None or aligned == n:
+            limit = min(limit, checkpoint - self._processed_prompt_columns)
+            n = min(n, limit)
+        aligned = chunk_end(vision, step, limit)
+        if aligned == n:
             return prompt_step(self)
         self.prefill_step_size = aligned
         try:
@@ -392,61 +468,114 @@ EXPECTED_VISION_CALL_SHA256 = (
 )
 
 
-def install_vision_encode_chunking(budget: int) -> None:
-    """Encode gemma4's images in pixel-bounded chunks, each materialized before the next. Upstream hands a request's whole image set to VisionModel.__call__ as one graph, so the encode's transient grows with the request's total pixels: measured here, 60 screenshots at 280 soft tokens peak 19.5 GB above the prefill that follows them. The encoder treats every image independently — a list of differently sized images runs image by image, a stacked batch attends within each row under its own padding mask and pools each row alone — so encoding contiguous groups and concatenating their tokens is the same output. Keyed to the pinned source; on drift, refuse to boot (patching.py).
+def install_image_features(bound: int) -> None:
+    """Encode each of gemma4's images alone, materialized before the next, and keep what is encoded, up to `bound` image tokens (image_features.py). Upstream hands a request's whole image set to VisionModel.__call__ as one graph, so the encode's transient grows with the request's total pixels. The encoder treats every image independently — a list of differently sized images runs image by image, a stacked batch attends within each row under its own padding mask and pools each row alone — and reads nothing of an image but its pixels and its position ids, so an image alone encodes to what the whole call gives for it (bit for bit for a list; to float rounding for a stacked batch) and its tokens can be kept under a hash of those two. The processor stacks a request's images when they share a size and lists them otherwise, so an image is keyed and encoded as a batch of one whichever way it came, and a turn that adds screenshots of another size finds the earlier ones kept. Keyed to the pinned source; on drift, refuse to boot (patching.py).
 
-    A chunk holds at most `budget` pixels, the processor's pixel limit (count.pixel_limit), which no image it encodes exceeds: an image is never split, so no smaller budget lowers the peak, and a larger one only batches images that each already fill the GPU, raising the transient for no speed."""
+    A list of images, and a stacked batch sent without position ids, are encoded this way; any other input goes to upstream as it came."""
     import mlx.core as mx
     from mlx_vlm.models.gemma4.vision import VisionModel
 
     expect_source(
-        "gemma4 vision-encode chunking",
+        "gemma4 per-image vision encode",
         "VisionModel.__call__",
         VisionModel.__call__,
         EXPECTED_VISION_CALL_SHA256,
-        "Chunking is output-identical only because the pinned source encodes every image "
-        "independently — re-verify that against the installed version, then re-pin "
-        "(analysis/src/locus/analysis/mlx/gemma4.py).",
+        "An image encoded alone is what the whole call gives for it, and can be kept under "
+        "a hash of its pixels and position ids, only because the pinned source encodes every "
+        "image independently and reads nothing else of it — re-verify both against the "
+        "installed version, then re-pin (analysis/src/locus/analysis/mlx/gemma4.py).",
     )
     original = VisionModel.__call__
+    kept = KeptFeatures(bound)
+    # Upstream encodes a list by calling the model again on each image, which lands back here.
+    alone = False
 
-    def chunked(self, pixel_values, pixel_position_ids=None):
-        images = (
-            list(pixel_values)
-            if isinstance(pixel_values, list)
-            else [pixel_values[i] for i in range(pixel_values.shape[0])]
-            if pixel_position_ids is None and getattr(pixel_values, "ndim", 0) == 4
-            else None
+    def per_image(self, pixel_values, pixel_position_ids=None):
+        nonlocal alone
+        listed = isinstance(pixel_values, list)
+        stacked = (
+            not listed
+            and pixel_position_ids is None
+            and getattr(pixel_values, "ndim", 0) == 4
         )
-        if images is None or len(images) <= 1:
+        if alone or not (listed or stacked):
             return original(self, pixel_values, pixel_position_ids)
         positions = (
             pixel_position_ids
             if isinstance(pixel_position_ids, list)
-            else [None] * len(images)
+            else [None] * len(pixel_values)
         )
-        groups = image_groups([img.shape[-2] * img.shape[-1] for img in images], budget)
-        if len(groups) == 1:
-            return original(self, pixel_values, pixel_position_ids)
-        parts = []
-        for start, end in groups:
-            if isinstance(pixel_values, list):
-                pos = positions[start:end]
-                out = original(
-                    self,
-                    images[start:end],
-                    pos if any(p is not None for p in pos) else None,
-                )
-            else:
-                out = original(self, pixel_values[start:end], None)
-            # Materialize this chunk and release the allocator's cache, so each chunk's encode
-            # transient exists alone.
-            mx.eval(out)
-            mx.clear_cache()
-            parts.append(out)
-        return mx.concatenate(parts, axis=1)
 
-    VisionModel.__call__ = chunked
+        # One image in mlx at a time: a listed image the processor left on the CPU is copied in
+        # to be keyed and again to be encoded, never all of them at once.
+        def image(i):
+            pixels = pixel_values[i]
+            if not isinstance(pixels, mx.array):
+                pixels = mx.array(pixels)
+            if positions[i] is None and pixels.ndim == 3:
+                pixels = pixels[None]
+            return pixels
+
+        def encode(i):
+            nonlocal alone
+            alone = True
+            try:
+                if positions[i] is None:
+                    return (original(self, image(i), None),)
+                return (original(self, [image(i)], [positions[i]]),)
+            finally:
+                alone = False
+
+        parts = kept.of(
+            [image_key(image(i), positions[i]) for i in range(len(pixel_values))],
+            encode,
+        )
+        return mx.concatenate([part[0] for part in parts], axis=1)
+
+    VisionModel.__call__ = per_image
+
+
+EXPECTED_GEMMA4_SCATTER_SHA256 = (
+    "f6e12afdf724869613514f1b0aab83317478f11d0070e39906ca1ff4ec211908"
+)
+EXPECTED_GEMMA3_SCATTER_SHA256 = (
+    "9398477734347db77c2b6491a70d62af73a136fbfa1c196f978d04ae0e91acb7"
+)
+EXPECTED_INPUT_EMBEDDINGS_SHA256 = (
+    "7c6894b5ef4719e5c3b790d267d21c0a28e7ef7822d9b7b5a742b11c28e84d43"
+)
+
+
+def install_image_scatter() -> None:
+    """Place gemma4's image features into the prompt's embeddings with upstream's Gemma 3 masked_scatter. Gemma 4's own builds int32 running counts over every element of the prompt's embeddings, image or text, to index the features it gathers: 12 bytes an element, 8 GiB at a full context of the 26B-A4B's embeddings whatever it holds. Gemma 3's finds where the mask is set on the CPU and writes the features there: in mlx, a copy of the embeddings and 4 bytes per image element; on the CPU, 8 bytes per image element while it finds them, pageable memory released before the scatter runs and outside mlx's peak. At a full context of the 26B-A4B that is 1.6 GiB in mlx for a prompt of a few screenshots and 3.7 GiB, with 4.7 on the CPU, for one that is 85% screenshots. Both put the k-th feature element at the k-th set position of the mask, the same bits, and get_input_embeddings, the one caller, builds that mask from the prompt's image tokens. Keyed to the pinned source of all three; on drift, refuse to boot (patching.py)."""
+    from mlx_vlm.models.gemma3 import gemma3
+    from mlx_vlm.models.gemma4 import gemma4
+
+    owes = (
+        "Re-read both masked_scatter functions and get_input_embeddings, the one caller: "
+        "each must put the k-th source element at the k-th set position of the mask, and the "
+        "caller must reach the function through the module's name — then re-validate and "
+        "re-pin (analysis/src/locus/analysis/mlx/gemma4.py)."
+    )
+    for what, fn, sha in (
+        (
+            "gemma4 masked_scatter",
+            gemma4.masked_scatter,
+            EXPECTED_GEMMA4_SCATTER_SHA256,
+        ),
+        (
+            "gemma3 masked_scatter",
+            gemma3.masked_scatter,
+            EXPECTED_GEMMA3_SCATTER_SHA256,
+        ),
+        (
+            "gemma4 Model.get_input_embeddings",
+            gemma4.Model.get_input_embeddings,
+            EXPECTED_INPUT_EMBEDDINGS_SHA256,
+        ),
+    ):
+        expect_source("gemma4 image scatter", what, fn, sha, owes)
+    gemma4.masked_scatter = gemma3.masked_scatter
 
 
 def encoded_size(
@@ -520,7 +649,7 @@ def _replace_once(
 
 
 def canonical_template() -> str:
-    """Google's canonical Gemma 4 chat template at the pinned revision, fetched once into the Hugging Face cache, with the two repairs, and a tool reply's parts rendered in the order sent; a fetch that fails, or content that does not hash to the pin, refuses."""
+    """Google's canonical Gemma 4 chat template at the pinned revision, fetched once into the Hugging Face cache, with the three repairs, and a tool reply's parts rendered in the order sent; a fetch that fails, or content that does not hash to the pin, refuses."""
     import hashlib
     from pathlib import Path
 
@@ -561,6 +690,16 @@ def canonical_template() -> str:
     )
     template = _replace_once(
         template, "thought close", PADDED_THOUGHT_CLOSE, FAITHFUL_THOUGHT_CLOSE, owes
+    )
+    template = _replace_once(
+        template,
+        "text before calls",
+        CONTENT_AFTER_REPLIES,
+        CONTENT_HELD_FOR_ITS_PLACE,
+        owes,
+    )
+    template = _replace_once(
+        template, "text before calls", TOOL_CALLS_OPEN, CONTENT_BEFORE_CALLS, owes
     )
     return _replace_once(
         template,

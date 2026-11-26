@@ -876,14 +876,18 @@ def test_a_capture_lays_out_complete_before_its_scrolls_apply(
 ):
     """A scroll applied while the page's images and fonts are still arriving lands where the
     content's height at that instant allows and stays there. A capture builds the snapshot
-    page, waits for its fonts and images, and only then pauses at the moment."""
+    page, waits for its fonts and the images it fetches from the network, and only then pauses
+    at the moment."""
     from test_replay import scroll, tall_png
 
+    tall_png(tmp_path / "tall.png", 2000)
     img = {
         "type": NodeType.Element,
         "tagName": "img",
         "id": 4,
-        "attributes": {"src": tall_png(tmp_path / "tall.png", 2000).as_uri()},
+        # Playwright routes only network requests, so the image is addressed over https,
+        # where the route below serves it late.
+        "attributes": {"src": "https://locus-render-test.invalid/tall.png"},
         "childNodes": [],
     }
     scroller = {

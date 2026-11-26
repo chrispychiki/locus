@@ -9,7 +9,7 @@ EXPECTED_SHA256 = {
     "sample_utils.make_logits_processors": "c816942e4b33b27b3191b2ce3d52d237b965f2fc7933b3dad36bcf58af249bcb",
     "sample_utils.make_presence_penalty": "b8d09ef9aab984beaac7fa3448f80f115118f011914602444c3c3b2afb3d6371",
     "ResponseGenerator._make_logits_processors": "dbcfb849a7cd2af08d5c0cb5dd7bd12ed5ebe7646c32cc99bbb3ef2e3b697a97",
-    "ResponseGenerator._start_batch_request": "af6ab4d3a1d425e23e8e0adf84998904587ab27859ef7951a314194f159503b7",
+    "ResponseGenerator._start_batch_request": "82232d7075681c260b840f12794e3f2f9aa733e6e8cba98bd81747976afdb270",
     "PromptProcessingBatch.__init__": "7ff5403e3d4852a0ef0021f0ea6050755bf73e7d4143478e6c7c8f1e885526fa",
     "PromptProcessingBatch.generate": "b83bcedbc806108884b94af4056f190a9984791cf75d713e8eb8778b88c07760",
     "GenerationBatch._step": "51cc7f9893b16eccfcff77c223cc6fe2f5c9aa69b46f75f221ff34390ac89115",

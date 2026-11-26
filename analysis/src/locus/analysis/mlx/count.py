@@ -2,7 +2,7 @@
 
 A chat-completions request's prompt_tokens is decided on the CPU before the GPU sees anything: upstream renders the model's chat template over the request and runs the model's processor over it and its images (server/openai.py chat_completions_endpoint into server/generation.py _cpu_preprocess). prompt_tokens() runs those same steps through upstream's own functions, as the server patches them (chat_turns.py, and gemma4.py for a Gemma 4 card), on the model's processor and config loaded without its weights, under the environment the server serves the model under (serve.serving_env), so a local card's count is the server's count by construction — offline, nothing booted, no copy of the template, the tokenizer or the image arithmetic kept here. Where the server preprocesses a request's images all at once, the count takes each distinct image size once (prompt_tokens says why that is the same number), so what it holds does not grow with the number of images.
 
-The steps follow upstream's chat handler, load and preprocessing, and the shortcut and the sizing (grid, processed_size, pixel_limit) rest on the model's processor, so all are pinned to their source like every upstream-keyed patch (patching.py): a changed source refuses until the steps are re-checked against it.
+The steps follow upstream's chat handler, load and preprocessing, and the shortcut and the sizing (grid, processed_size, the cell budget) rest on the model's processor, so all are pinned to their source like every upstream-keyed patch (patching.py): a changed source refuses until the steps are re-checked against it.
 """
 
 import functools
@@ -20,19 +20,19 @@ from .patching import expect_source, refuse
 MODEL_FILES = ["*.json", "*.jsonl", "*.py", "*.model", "*.tiktoken", "*.txt", "*.jinja"]
 
 EXPECTED_CHAT_HANDLER_SHA256 = (
-    "f94a064abb6e43d73f57021068b9d6ce413646f716a89f57a99622be4e7debc8"
+    "408470fe9d3bb8a5df013941a9eaa673d70051c5bd35c2f2983ec66235367c8f"
 )
 EXPECTED_CPU_PREPROCESS_SHA256 = (
     "987ac63286683d76cab4e84a32cf74a8da572ac2dbe63674092fbe7780e8781b"
 )
 EXPECTED_LOAD_SHA256 = (
-    "643df673d4477369118888c1402eae8997de9add18fb5589ef21b01329cd1574"
+    "892d9353eb1acd0129c0b718ce79498635f4490acea46c5d9c3eaf4263873431"
 )
 EXPECTED_LOAD_MODEL_SHA256 = (
-    "eb56291c006f93e7412c68a3420564f202084592d6ddd466fbcbfef97214faf6"
+    "d319ad1ea7a2087fcf4ad8722b87c8ac97c0d9762b7dc5129e67bda3d94c88b3"
 )
 EXPECTED_LOAD_MODEL_RESOURCES_SHA256 = (
-    "a0ebe7f67733c94c81df0cf5a43cb57c8b4c835dd9a58b3fc9b237b6c0820da6"
+    "c6bbf491e1b3e33366d0b76d3c465d470ca18471416e53301ff2d38e219401e2"
 )
 EXPECTED_GET_MODEL_PATH_SHA256 = (
     "d9f63cd47b42cb81a2878b99d906b26c7399ab79fb0a82816b2d08e5b44647f9"
@@ -95,7 +95,7 @@ JUDGED_PROCESSORS = {
     ),
 }
 
-OWES = "Re-check prompt_tokens' steps and the image processor's sizing that grid, processed_size and pixel_limit read against the new source and re-pin (analysis/src/locus/analysis/mlx/count.py)."
+OWES = "Re-check prompt_tokens' steps and the image processor's sizing that grid, processed_size and the cell budget read against the new source and re-pin (analysis/src/locus/analysis/mlx/count.py)."
 
 
 def _verify_upstream() -> None:
@@ -159,7 +159,7 @@ def _verify_upstream() -> None:
 
 
 def _verify_processor(processor, family: str) -> None:
-    """Refuse unless both the processor, whose expansion the shortcut rests on, and its image processor, whose sizing grid, processed_size and pixel_limit read, are classes of the module judged for the card's family, at its judged source."""
+    """Refuse unless both the processor, whose expansion the shortcut rests on, and its image processor, whose sizing grid, processed_size and the cell budget read, are classes of the module judged for the card's family, at its judged source."""
     import importlib
 
     judged, sha = JUDGED_PROCESSORS[family]
@@ -472,7 +472,7 @@ def image_tokens(model: str, width: int, height: int) -> int:
 
 @functools.cache
 def _check_image_tokens(model: str) -> None:
-    """Refuse the card whose image_tokens holds a value outside what the model's processor encodes: below the cost of the smallest image it encodes, or above the cost of the largest. Run once, the first time the model's processor sizes or costs an image (grid, processed_size, image_tokens, pixel_limit), so every reader of the card's image_tokens has it checked before using it."""
+    """Refuse the card whose image_tokens holds a value outside what the model's processor encodes: below the cost of the smallest image it encodes, or above the cost of the largest. Run once, the first time the model's processor sizes or costs an image (grid, processed_size, image_tokens), so every reader of the card's image_tokens has it checked before using it."""
     from ..model.cards import load_card
 
     name = _slug(model)
@@ -531,16 +531,8 @@ def _processed_size(model: str, width: int, height: int) -> tuple[int, int]:
 
 
 @functools.cache
-def pixel_limit(model: str) -> int:
-    """The pixel limit the model's processor sizes images under in the serving env, in whole cells of its grid: Qwen3-VL's max_pixels floored to whole cells, Gemma 4's largest trained budget as the server patches it. A request that sets its own min_pixels can have a Qwen3-VL image encoded past it."""
-    require_extra("mlx.core", "mlx_vlm")
-    _check_image_tokens(model)
-    return _cell_budget(model) * _grid(model) ** 2
-
-
-@functools.cache
 def _cell_budget(model: str) -> int:
-    """How many grid cells the model's processor encodes one image in at most, under the serving env."""
+    """How many grid cells the model's processor encodes one image in at most, under the serving env: Qwen3-VL's max_pixels in whole cells, Gemma 4's largest trained budget as the server patches it."""
     cell = _grid(model)
     with _serving(model):
         _, _, _, options = _render(_one_image_request(model))

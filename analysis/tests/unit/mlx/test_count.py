@@ -114,7 +114,6 @@ def test_the_processor_sizes_by_its_own_rule():
 
 # Every cache a count under another pixel limit fills.
 SIZING_CACHES = (
-    "pixel_limit",
     "_cell_budget",
     "_largest_image",
     "_check_image_tokens",
@@ -123,7 +122,7 @@ SIZING_CACHES = (
 )
 
 
-def _pixel_limit_under(monkeypatch, max_pixels):
+def _cell_budget_under(monkeypatch, max_pixels):
     from locus.analysis.mlx import serve
 
     declared = serve.serving_env
@@ -135,20 +134,20 @@ def _pixel_limit_under(monkeypatch, max_pixels):
     for name in SIZING_CACHES:
         getattr(count, name).cache_clear()
     try:
-        return count.pixel_limit(MODEL)
+        return count._cell_budget(MODEL)
     finally:
         for name in SIZING_CACHES:
             getattr(count, name).cache_clear()
 
 
-def test_the_pixel_limit_is_the_processors_floored_to_whole_cells(monkeypatch):
-    assert count.pixel_limit(MODEL) == 4096 * 4096
-    assert _pixel_limit_under(monkeypatch, 1300 * 1024 + 500) == 1300 * 1024
+def test_the_cell_budget_is_the_processors_pixel_limit_in_whole_cells(monkeypatch):
+    assert count._cell_budget(MODEL) == 4096 * 4096 // 32**2
+    assert _cell_budget_under(monkeypatch, 1300 * 1024 + 500) == 1300
 
 
 def test_a_pixel_limit_under_one_cell_fails_loud(monkeypatch):
     with pytest.raises(ValueError, match="under one 32x32 cell"):
-        _pixel_limit_under(monkeypatch, 100)
+        _cell_budget_under(monkeypatch, 100)
 
 
 def test_the_processor_encodes_from_its_smallest_image_to_its_budget():
@@ -159,7 +158,7 @@ def test_the_processor_encodes_from_its_smallest_image_to_its_budget():
 
 def test_gemma4_encodes_up_to_its_largest_trained_budget():
     gemma = load_card("gemma-4-26b-a4b-6bit")["model"]
-    assert count.pixel_limit(gemma) == 1120 * 48 * 48
+    assert count._cell_budget(gemma) == 1120
     assert count._image_token_range(gemma) == (3, 1122)
 
 

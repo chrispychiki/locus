@@ -18,7 +18,7 @@ The server is upstream mlx-vlm behind an operational layer; it holds no opinion 
 Resize from new measurements, never by feel.
 
 An openai-compatible card also declares its `family`, `image_tokens`, and `base_url`.
-The bundled server bounds its memory with patches bound to each supported family's modules (Qwen's in mlx/fused_attention.py and mlx/vision_chunking.py, Gemma 4's in mlx/gemma4.py), so a model outside those families would be served without those bounds, and the count's per-image shortcut has been judged on those families' processors alone (mlx/count.py JUDGED_PROCESSORS); `family` states the card's membership, and a card outside SUPPORTED_FAMILIES is refused at load.
+The bundled server bounds its memory with patches bound to each supported family's modules (Qwen's in mlx/fused_attention.py and mlx/image_features.py, Gemma 4's in mlx/gemma4.py), so a model outside those families would be served without those bounds, and the count's per-image shortcut has been judged on those families' processors alone (mlx/count.py JUDGED_PROCESSORS); `family` states the card's membership, and a card outside SUPPORTED_FAMILIES is refused at load.
 `image_tokens` is a table keyed by an analysis's two kinds of screenshot, `activity_screenshots` (the pushed set) and `pulled_screenshots` (the served pulls). Each value is the token count of one screenshot of that kind at any viewport: the renderer draws the screenshot at the largest size on the model's grid whose cost in the server's count fits the value (budget.image_geometry). Pricing counts the window's screenshots at the activity value, so how much a window holds follows the card.
 An openai-compatible card whose model thinks inside other markers than upstream's `<think>` and `</think>` declares them as `thinking_markers = [start, end]`: the bundled server's thinking budget and thinking-aware grammar match those tokens (mlx/serve.py serving_env).
 An openai-compatible card may also declare `chat_template_kwargs`, a table of options to the model's chat template, sent verbatim on every request in the field of that name, the one vLLM and SGLang take; the bundled server hands it to the template (mlx/chat_turns.py).
@@ -30,7 +30,7 @@ Every Gemini card declares the block, because its wire always bills — a Gemini
 The shipped openai-compatible cards declare none: a call to the bundled server spends nothing real.
 
 The supported-fields set is the declared boundary: a card may only carry sampling fields the bundled server verifiably honors end to end.
-Upstream's batched sampler implements temperature/top_p/top_k (min_p is accepted at the wire and dropped before the draw) — verified at mlx-vlm 0.7.12 (https://github.com/Blaizzy/mlx-vlm/blob/v0.7.12/mlx_vlm/server/generation.py: _make_sampler builds _PositionedTargetSampler from temperature/top_p/top_k/seed; a request setting top_n_sigma, p_less or typical_p gets another sampler, which no card claims); presence_penalty runs as a logit processor over the tokens the request has generated, the bundled server's own (mlx/presence_penalty.py).
+Upstream's batched sampler implements temperature/top_p/top_k (min_p is accepted at the wire and dropped before the draw) — verified at mlx-vlm 0.8.1 (https://github.com/Neywa-Labs/mlx-vlm/blob/v0.8.1/mlx_vlm/server/generation.py: _make_sampler builds _PositionedTargetSampler from temperature/top_p/top_k/seed; a request setting top_n_sigma, p_less or typical_p gets another sampler, which no card claims); presence_penalty runs as a logit processor over the tokens the request has generated, the bundled server's own (mlx/presence_penalty.py).
 Extend SUPPORTED_SAMPLING only after verifying the engine honors the new field at the draw.
 """
 
@@ -328,7 +328,7 @@ def load_card(name: str) -> dict:
     if card.get("family") not in SUPPORTED_FAMILIES:
         raise ValueError(
             f"card '{name}' declares family {card.get('family')!r}; the bundled "
-            f"server's memory bounds (mlx/fused_attention.py, mlx/vision_chunking.py, "
+            f"server's memory bounds (mlx/fused_attention.py, mlx/image_features.py, "
             f"mlx/gemma4.py) patch {sorted(SUPPORTED_FAMILIES)}'s modules, and the count's "
             f"per-image shortcut is judged on those families' processors (mlx/count.py) — a model "
             f"outside those families would be served without the bounds. Declare "

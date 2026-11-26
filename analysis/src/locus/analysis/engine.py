@@ -395,7 +395,7 @@ def _pose(
             # puts it in a system block), so withdrawing it would rewrite the
             # head of a conversation whose every request otherwise strictly
             # extends the last — the shape Gemini's implicit caching prices
-            # and any server-side prefix cache reuses on. The answer is forced
+            # and the local server's held conversation reuses on. The answer is forced
             # by the task the reply carried; a call made anyway is failed in
             # the tool's own channel.
             response = send()
@@ -474,9 +474,14 @@ def run_analysis(
     def activity_size(width: int, height: int) -> tuple:
         return conv.screenshot_size(width, height, pushed=True)
 
-    with RenderSession(
-        conn, {s.label: s.slice_id for s in table}, out_dir / "screenshots"
-    ) as renderer:
+    # Every turn of the analysis is one held conversation: a backend that can keep its cache
+    # between them does, and the block's end releases it.
+    with (
+        conv.held(),
+        RenderSession(
+            conn, {s.label: s.slice_id for s in table}, out_dir / "screenshots"
+        ) as renderer,
+    ):
         moments = [
             (label_of[sid], ts)
             for sid, timestamps in pushed.items()

@@ -18,6 +18,7 @@ import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -184,6 +185,11 @@ class Conversation(ABC):
 
     def prefetch_images(self, image_paths) -> None:
         """Latency hint for a batch of images the conversation is about to carry. A backend that must move image bytes somewhere before they can ride a request (Gemini's Files API) satisfies the batch concurrently here so the add_user_image calls that follow hit its cache; a backend whose images ride as local paths has nothing to move and inherits this no-op. Semantics never change: a caller that skips this sends identical requests, just slower."""
+
+    @contextmanager
+    def held(self):
+        """The calls made inside form one conversation the backend may hold between them, released on exit, however the block ends. A backend whose server keeps nothing between calls inherits this no-op; the requests sent are the same either way."""
+        yield
 
     def add_user_text(self, text: str) -> None:
         self._add_user_text(text)

@@ -16,7 +16,7 @@ Some possible verdicts:
 - **The evidence was faithful and the model misread it.** The model simply isn't capable enough, or a bad prompt steered them wrong.
 - **The analysis was constructed badly.** The question was vague, or the window didn't include the relevant slice(s).
 - **Your synthesis was wrong.** The supports hold and the conclusion built on them doesn't.
-- **The operator's inputs steered it.** The site context or a definition is stale or wrong, and the model read faithfully under the bad frame.
+- **The operator's inputs steered the model.** The site context or a definition is stale or wrong, and the model read faithfully under the bad frame.
 - **The recording can't answer it.** Masking withheld the content, capture never got the moment, or the claim is an inference the evidence can neither prove nor refute.
 
 Walk the operator through your verdict and how you arrived at it. Present replays if relevant. Discuss what the ground truth is and whether it can even be determined before proposing any changes.

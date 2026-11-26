@@ -87,12 +87,14 @@ class TestTelemetryMiddleware:
 
         from locus.analysis.mlx import serve
 
-        monkeypatch.setattr(serve, "embed_step", {"images": 9, "seconds": 1.0})
+        monkeypatch.setattr(
+            serve, "embed_step", {"images": 9, "encoded": 9, "seconds": 1.0}
+        )
 
-        def request(images, seconds):
+        def request(images, encoded, seconds):
             async def app(scope, receive, send):
                 assert serve.embed_step == {}, "an earlier request's step is still set"
-                serve.embed_step.update(images=images, seconds=seconds)
+                serve.embed_step.update(images=images, encoded=encoded, seconds=seconds)
 
             return app
 
@@ -100,13 +102,24 @@ class TestTelemetryMiddleware:
             pass
 
         with caplog.at_level(logging.INFO, logger="locus.analysis.mlx.serve"):
-            run_asgi(TelemetryMiddleware(request(27, 53.26)), http_scope(), [])
-            run_asgi(TelemetryMiddleware(request(1, 2.0)), http_scope(), [])
+            run_asgi(TelemetryMiddleware(request(27, 27, 53.26)), http_scope(), [])
+            run_asgi(TelemetryMiddleware(request(31, 4, 9.1)), http_scope(), [])
+            run_asgi(TelemetryMiddleware(request(1, 0, 2.0)), http_scope(), [])
             run_asgi(TelemetryMiddleware(never_embedded), http_scope(), [])
         lines = [r.getMessage() for r in caplog.records if "done in" in r.message]
-        assert ", embed step 53.3s, 27 images in the request: wired max" in lines[0]
-        assert ", embed step 2.0s, 1 image in the request: wired max" in lines[1]
-        assert "embed step" not in lines[2]
+        assert (
+            ", embed step 53.3s, 27 images in the request, 27 encoded: wired max"
+            in lines[0]
+        )
+        assert (
+            ", embed step 9.1s, 31 images in the request, 4 encoded: wired max"
+            in lines[1]
+        )
+        assert (
+            ", embed step 2.0s, 1 image in the request, 0 encoded: wired max"
+            in lines[2]
+        )
+        assert "embed step" not in lines[3]
 
     def test_ends_even_when_inner_app_raises(self):
         async def inner(scope, receive, send):
@@ -921,7 +934,7 @@ class TestAdmission:
             assert middleware.admission.state() == {"running": 1, "waiting": 0}
             gate.set()
             await first
-            assert not middleware.slot.locked(), (
+            assert not middleware.admission.serving, (
                 "the cancelled waiter's acquire never took the slot"
             )
             later = asyncio.create_task(
@@ -962,7 +975,13 @@ class TestHealthAdmission:
 
     def test_health_carries_the_admission_state(self):
         admission = Admission()
-        admission.running, admission.waiting = 1, 4
+
+        async def line():
+            for _ in range(5):
+                admission.join(None)
+
+        asyncio.run(line())
+        admission.running = 1
 
         async def inner(scope, receive, send):
             await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -979,6 +998,176 @@ class TestHealthAdmission:
             next(m for m in sent if m["type"] == "http.response.body")["body"]
         )
         assert payload["admission"] == {"running": 1, "waiting": 4}
+
+
+class TestLoadedAtStartup:
+    """Upstream's startup returns while the model still loads in a task of its own; the server's startup ends only when that load does, and fails with it."""
+
+    def startup(self, monkeypatch, failure):
+        import importlib
+
+        runtime = importlib.import_module("mlx_vlm.server.app").runtime
+        monkeypatch.setattr(runtime, "preload_in_progress", False)
+        monkeypatch.setattr(runtime, "preload_failures", {})
+        sent = []
+
+        async def upstream(scope, receive, send):
+            await receive()
+            runtime.preload_in_progress = True
+
+            async def load():
+                await asyncio.sleep(0.05)
+                if failure:
+                    runtime.preload_failures["text_generation"] = {
+                        "model": "m",
+                        "error": failure,
+                    }
+                sent.append("loaded")
+                runtime.preload_in_progress = False
+
+            asyncio.get_running_loop().create_task(load())
+            await send({"type": "lifespan.startup.complete"})
+
+        async def receive():
+            return {"type": "lifespan.startup"}
+
+        async def send(message):
+            sent.append(message)
+
+        middleware = serve.LoadedAtStartupMiddleware(upstream)
+        asyncio.run(middleware({"type": "lifespan"}, receive, send))
+        return sent
+
+    def test_startup_completes_only_once_the_model_has_loaded(self, monkeypatch):
+        assert self.startup(monkeypatch, None) == [
+            "loaded",
+            {"type": "lifespan.startup.complete"},
+        ]
+
+    def test_a_failed_load_fails_the_startup_with_its_error(self, monkeypatch):
+        sent = self.startup(monkeypatch, "no such repo")
+        assert sent[0] == "loaded"
+        assert sent[1]["type"] == "lifespan.startup.failed"
+        assert "m did not load: no such repo" in sent[1]["message"]
+
+    def test_upstreams_startup_and_load_are_the_pinned_source(self):
+        serve.LoadedAtStartupMiddleware.verify_upstream()
+
+
+class TestReservation:
+    """After a leased turn that left the server holding its conversation, the slot waits for that lease's next turn: for the reservation's seconds, until a release, and never after a response that did not reach its end."""
+
+    @pytest.fixture(autouse=True)
+    def held(self, monkeypatch):
+        from locus.analysis.mlx import held_turns
+
+        self.seconds = {}
+        self.released = []
+        monkeypatch.setattr(
+            held_turns,
+            "reservation",
+            lambda turn: 0.0 if turn is None else self.seconds.get(turn.lease, 0.0),
+        )
+        monkeypatch.setattr(
+            held_turns, "release", lambda lease: self.released.append(lease) or True
+        )
+
+    def drive(self, body):
+        events, gates = [], {}
+
+        async def app(scope, receive, send):
+            name = scope["name"]
+            events.append(f"{name}+")
+            await gates.setdefault(name, asyncio.Event()).wait()
+            await send({"type": "http.response.body", "body": b"x", "more_body": True})
+            if not scope.get("left"):
+                await send({"type": "http.response.body", "body": b""})
+            events.append(f"{name}-")
+
+        middleware = AdmissionMiddleware(app, Admission())
+
+        async def noop(message):
+            pass
+
+        def start(name, lease=None, left=False):
+            headers = [(b"x-locus-lease", lease.encode())] if lease else []
+            scope = {**CHAT, "name": name, "headers": headers, "left": left}
+            return asyncio.create_task(middleware(scope, _stays, noop))
+
+        def finish(name):
+            gates.setdefault(name, asyncio.Event()).set()
+
+        async def run():
+            await body(middleware, start, finish)
+
+        asyncio.run(run())
+        return events
+
+    def test_the_leases_next_turn_goes_ahead_of_the_line(self):
+        self.seconds["A"] = 30.0
+
+        async def body(middleware, start, finish):
+            a1 = start("a1", "A")
+            await asyncio.sleep(0.01)
+            b = start("b")
+            finish("a1")
+            await a1
+            await asyncio.sleep(0.05)
+            assert middleware.admission.state()["reserved"]["lease"] == "A"
+            a2 = start("a2", "A")
+            finish("a2")
+            await a2
+            self.seconds.clear()
+            await asyncio.sleep(0.01)
+            finish("b")
+            await b
+
+        assert self.drive(body) == ["a1+", "a1-", "a2+", "a2-", "b+", "b-"]
+
+    def test_the_line_moves_on_when_the_reservation_lapses(self):
+        self.seconds["A"] = 0.05
+
+        async def body(middleware, start, finish):
+            a1 = start("a1", "A")
+            await asyncio.sleep(0.01)
+            b = start("b")
+            finish("a1")
+            finish("b")
+            await asyncio.gather(a1, b)
+
+        assert self.drive(body) == ["a1+", "a1-", "b+", "b-"]
+
+    def test_a_release_ends_the_reservation(self):
+        self.seconds["A"] = 30.0
+
+        async def body(middleware, start, finish):
+            a1 = start("a1", "A")
+            await asyncio.sleep(0.01)
+            b = start("b")
+            finish("a1")
+            await a1
+            await asyncio.sleep(0.02)
+            assert not middleware.admission.serving
+            assert middleware.admission.end_lease("A")
+            finish("b")
+            await asyncio.wait_for(b, 1)
+
+        assert self.drive(body) == ["a1+", "a1-", "b+", "b-"]
+        assert self.released == ["A"]
+
+    def test_a_response_that_did_not_reach_its_end_reserves_nothing(self):
+        self.seconds["A"] = 30.0
+
+        async def body(middleware, start, finish):
+            a1 = start("a1", "A", left=True)
+            await asyncio.sleep(0.01)
+            b = start("b")
+            finish("a1")
+            finish("b")
+            await asyncio.wait_for(asyncio.gather(a1, b), 1)
+            assert "reserved" not in middleware.admission.state()
+
+        assert self.drive(body) == ["a1+", "a1-", "b+", "b-"]
 
 
 class TestPreprocessSerializer:
@@ -1037,7 +1226,12 @@ class TestEmbedStep:
         from mlx_vlm.server import generation, openai
 
         def encode(self, raw_inputs, images=None, apc_semantic_hash=None):
+            from locus.analysis.mlx import image_features
+
             seen["pixels_at_encode"] = "pixel_values" in raw_inputs
+            seen["upstream_cache"] = self.vision_cache
+            # What the served family's per-image encode reports as it runs inside the step.
+            image_features.last_encode.update(seen.get("encodes", {}))
             return raw_inputs["input_ids"], {"inputs_embeds": mx.zeros((1, 2, 4))}
 
         # The stand-in encode has its own source, so the pin is lifted for it; the pin
@@ -1083,6 +1277,43 @@ class TestEmbedStep:
         )
         assert serve.embed_step["images"] == 2
         assert serve.embed_step["seconds"] >= 0
+
+    def test_the_step_says_how_many_images_it_encoded(self, monkeypatch):
+        import mlx.core as mx
+        from locus.analysis.mlx import image_features, serve
+
+        monkeypatch.setattr(serve, "embed_step", {})
+        monkeypatch.setattr(image_features, "last_encode", {"images": 9, "encoded": 9})
+        seen = {}
+        generator = self._install(monkeypatch, seen)
+        dummy = object.__new__(generator)
+        generator._gpu_embed(dummy, {"input_ids": mx.array([[1, 2]])}, None)
+        assert serve.embed_step["encoded"] == 0, (
+            "an earlier request's count is not this one's"
+        )
+
+        seen["encodes"] = {"images": 31, "encoded": 4}
+        generator._gpu_embed(
+            dummy,
+            {"input_ids": mx.array([[1, 2]]), "pixel_values": mx.zeros((8, 4))},
+            ["a.png"] * 31,
+        )
+        assert serve.embed_step["images"] == 31
+        assert serve.embed_step["encoded"] == 4
+
+    def test_upstreams_feature_cache_is_out_of_the_step(self, monkeypatch):
+        import mlx.core as mx
+
+        seen = {}
+        generator = self._install(monkeypatch, seen)
+        dummy = object.__new__(generator)
+        dummy.vision_cache = object()
+        generator._gpu_embed(
+            dummy,
+            {"input_ids": mx.array([[1, 2]]), "pixel_values": mx.zeros((8, 4))},
+            ["a.png"],
+        )
+        assert seen["upstream_cache"] is None
 
     def test_the_usage_chunk_carries_the_steps_time_in_its_timings(self, monkeypatch):
         import json
@@ -1307,7 +1538,7 @@ class TestGpuTracking:
             await asyncio.wait_for(middleware(CHAT, _stays, noop_send), 1)
 
         asyncio.run(run())
-        assert not middleware.slot.locked()
+        assert not middleware.admission.serving
 
     def test_a_cancelled_drain_still_frees_the_slot(self):
         """The server shutting down cancels a request whose slot is waiting on the GPU: the slot is released, never orphaned."""
@@ -1325,11 +1556,11 @@ class TestGpuTracking:
         async def run():
             task = asyncio.create_task(middleware(CHAT, _stays, noop_send))
             await asyncio.sleep(0.02)
-            assert middleware.slot.locked()
+            assert middleware.admission.serving
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            assert not middleware.slot.locked()
+            assert not middleware.admission.serving
 
         asyncio.run(run())
         assert admission.state() == {"running": 0, "waiting": 0}
@@ -1507,14 +1738,15 @@ def serving(app, port, host):
     print("serving")
 
 serve.serve_guarded = serving
+serve.refuse_if_resident = lambda port, host: None
 sys.argv = ["locus-mlx-serve", sys.argv[1]]
 serve.main()
 """
 
 
 @pytest.mark.parametrize("slug", ["qwen3.6-35b-a3b-6bit", "gemma-4-26b-a4b-6bit"])
-def test_the_boot_reads_the_encode_cap_and_installs_every_patch_for_real(slug):
-    """The boot in a process of its own, every patch the card's family needs installed and the encode cap read through the count, the model's files (and Gemma 4's canonical template) from this machine's Hugging Face cache; only the GPU limits and serving are stubbed. The count verifies upstream's unpatched source, so a patch applied before the cap is read refuses this boot, as does a patch whose own source check finds another patch already applied."""
+def test_the_boot_installs_every_patch_for_real(slug):
+    """The boot in a process of its own, every patch the card's family needs installed, the model's files (and Gemma 4's canonical template) from this machine's Hugging Face cache; only the GPU limits and serving are stubbed. A patch whose own source check finds another patch already applied refuses this boot."""
     env = {**os.environ, **serve.serving_env(slug), "HF_HUB_OFFLINE": "1"}
     done = subprocess.run(
         [sys.executable, "-c", BOOT_UNTIL_SERVING, slug],
@@ -1543,6 +1775,9 @@ COMMON_PATCHES = {
     "install_gpu_tracking",
     "install_presence_penalty",
     "install_chat_turns",
+    "install_tool_calls",
+    "verify_upstream",
+    "install_held_turns",
 }
 
 
@@ -1551,15 +1786,17 @@ COMMON_PATCHES = {
     [
         (
             "qwen3.6-35b-a3b-6bit",
-            {"qwen3.install_vision_encode_chunking", "qwen3.install_fused_attention"},
+            {"qwen3.install_image_features", "qwen3.install_fused_attention"},
         ),
         (
             "gemma-4-26b-a4b-6bit",
             {
                 "gemma4.install_processor_contract",
                 "gemma4.install_reasoning_markers",
-                "gemma4.install_vision_encode_chunking",
+                "gemma4.install_image_features",
+                "gemma4.install_image_scatter",
                 "gemma4.install_image_aligned_prefill",
+                "gemma4.install_shared_kv_attention",
             },
         ),
     ],
@@ -1567,16 +1804,17 @@ COMMON_PATCHES = {
 def test_the_boot_installs_every_patch_before_it_serves(
     monkeypatch, slug, family_patches
 ):
-    """Each patch is proven where it lives; this proves the boot runs every one the served family needs, and none of the other family's, before the server takes a request, so a dropped install call cannot pass the suite."""
+    """Each patch is proven where it lives; this proves the boot runs every one the served family needs, and none of the other family's, before the server takes a request, so a dropped install call cannot pass the suite. The kept image features are bounded at the card's context."""
     import mlx.core as mx
-    import mlx_vlm.utils as mlx_utils
     from locus.analysis.mlx import (
         chat_turns,
-        count,
         fused_attention,
         gemma4,
+        held_turns,
+        image_features,
         presence_penalty,
-        vision_chunking,
+        shared_kv_attention,
+        tool_calls,
     )
     from locus.analysis.model.cards import load_card
     from mlx_vlm.server import app as server_app
@@ -1585,9 +1823,15 @@ def test_the_boot_installs_every_patch_before_it_serves(
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("MLX_VLM_PRELOAD_MODEL", load_card(slug)["model"])
     installed = []
+    bounds = []
 
     def recording(name):
-        return lambda *args, **kwargs: installed.append(name)
+        def record(*args, **kwargs):
+            installed.append(name)
+            if name.endswith("install_image_features"):
+                bounds.extend(args)
+
+        return record
 
     for module, name in [
         (serve, "install_heif_decode"),
@@ -1597,28 +1841,64 @@ def test_the_boot_installs_every_patch_before_it_serves(
         (serve, "install_gpu_tracking"),
         (presence_penalty, "install_presence_penalty"),
         (chat_turns, "install_chat_turns"),
+        (tool_calls, "install_tool_calls"),
+        (held_turns, "verify_upstream"),
+        (held_turns, "install_held_turns"),
+        (serve, "refuse_if_resident"),
         (serve, "serve_guarded"),
     ]:
         monkeypatch.setattr(module, name, recording(name))
     for family, module, name in [
-        ("qwen3", vision_chunking, "install_vision_encode_chunking"),
+        ("qwen3", image_features, "install_image_features"),
         ("qwen3", fused_attention, "install_fused_attention"),
         ("gemma4", gemma4, "install_processor_contract"),
         ("gemma4", gemma4, "install_reasoning_markers"),
-        ("gemma4", gemma4, "install_vision_encode_chunking"),
+        ("gemma4", gemma4, "install_image_features"),
+        ("gemma4", gemma4, "install_image_scatter"),
         ("gemma4", gemma4, "install_image_aligned_prefill"),
+        ("gemma4", shared_kv_attention, "install_shared_kv_attention"),
     ]:
         monkeypatch.setattr(module, name, recording(f"{family}.{name}"))
+    # The step reads the model's config, from the Hub when it is not cached; prefill_step is
+    # proven where it lives.
+    monkeypatch.setattr(gemma4, "prefill_step", lambda model, default: default)
     monkeypatch.setattr(serve, "install_log_handler", lambda: None)
     monkeypatch.setattr(serve, "_wired_cap_bytes", lambda: 2**30)
     monkeypatch.setattr(mx, "set_wired_limit", lambda cap: None)
     monkeypatch.setattr(mx, "set_memory_limit", lambda cap: None)
     monkeypatch.setattr(server_app, "add_middleware", lambda *args, **kwargs: None)
-    monkeypatch.setattr(mlx_utils, "get_model_path", lambda repo, **kwargs: None)
-    monkeypatch.setattr(count, "pixel_limit", lambda model: 4096 * 4096)
     monkeypatch.setattr(serve.sys, "argv", ["locus-mlx-serve", slug])
 
     serve.main()
 
+    assert installed[0] == "refuse_if_resident", (
+        "a boot the guard refuses does GPU work beside the resident server"
+    )
     assert installed[-1] == "serve_guarded"
-    assert set(installed[:-1]) == COMMON_PATCHES | family_patches
+    assert set(installed[1:-1]) == COMMON_PATCHES | family_patches
+    assert bounds == [load_card(slug)["context_tokens"]]
+
+
+def test_a_shared_kv_difference_is_served_on_mlx_and_logged(monkeypatch, caplog):
+    """Where the shared-KV kernels do not give mlx's bits, the boot goes on, serving through mlx's own kernel, and its log names the difference."""
+    from locus.analysis.mlx import gemma4, shared_kv_attention
+
+    for name in (
+        "install_processor_contract",
+        "install_reasoning_markers",
+        "install_image_features",
+        "install_image_scatter",
+        "install_image_aligned_prefill",
+    ):
+        monkeypatch.setattr(gemma4, name, lambda *args: None)
+    monkeypatch.setattr(
+        shared_kv_attention,
+        "install_shared_kv_attention",
+        lambda context_tokens: "7 of 8192 output values differ",
+    )
+    with caplog.at_level("INFO", logger=serve.logger.name):
+        serve.install_gemma4(1000)
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "not installed" in warnings[0] and "7 of 8192" in warnings[0]
+    assert "mlx's own kernel" in warnings[0]

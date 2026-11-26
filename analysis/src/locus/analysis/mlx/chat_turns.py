@@ -25,10 +25,10 @@ CARRIER = "chat_template_kwargs"
 RENDER_SETS = ("messages",)
 
 EXPECTED_SHA256 = {
-    "server/openai.py chat_completions_endpoint": "f94a064abb6e43d73f57021068b9d6ce413646f716a89f57a99622be4e7debc8",
+    "server/openai.py chat_completions_endpoint": "408470fe9d3bb8a5df013941a9eaa673d70051c5bd35c2f2983ec66235367c8f",
     "server/request_normalization.py _chat_message_to_prompt": "f43965254200dda17f3f6d34079efe846ebee3c836d76ac7d1e4d639862cf207",
-    "prompt_utils.py apply_chat_template": "376ce52e1b34b3aee9242e97e21b46d1f3818532c6ff27a4c31d4447b0ffcf8d",
-    "prompt_utils.py get_chat_template": "6cbda46759fa8de2c9e580b26210642aa0b93902be2fd63eaa4c14d612809d45",
+    "prompt_utils.py apply_chat_template": "1f38cd365b9e3251ef0d889b6136d61a9a325aceda9d81f1b944735ede7f2e9e",
+    "prompt_utils.py get_chat_template": "2e174410d61dafef21785828bdb723131ccbc0f951c316bd9398a903b856b705",
     "prompt_utils.py normalize_image_content": "b92c704d42e5953c346a2d40b96a50fdde6c8056ea455ff4887ef19d6effc8cf",
     "prompt_utils.py _normalize_tool_message": "cc377cf6dfedc6186daab2f849a0edbe276002aee8917dd819e02bf04d1f6775",
     "prompt_utils.py _content_media_count": "202e184739ee1e415ad03f465033ce9fa3b5f6766ca5fd725d90c8a8bd7cecc4",

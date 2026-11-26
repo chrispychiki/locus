@@ -1,4 +1,5 @@
 import json
+import socket
 import time
 from pathlib import Path
 
@@ -1574,7 +1575,7 @@ def _flattened(messages):
 
 
 def test_each_local_request_extends_the_last(tmp_path):
-    """The local server reuses a prefix only as a whole exact-prompt snapshot, so a later request pays prefill only for what it appended and nothing else. The conversation only ever grows — every part appended ahead of the call that sends it stays — so each request's token sequence is a strict extension of the last one's."""
+    """The local server reuses a held conversation only where the new prompt begins with it, so a later request pays prefill only for what it appended and nothing else. The conversation only ever grows — every part appended ahead of the call that sends it stays — so each request's token sequence is a strict extension of the last one's."""
     from types import SimpleNamespace
 
     sent = []
@@ -1625,9 +1626,114 @@ def test_each_local_request_extends_the_last(tmp_path):
     assert sent[1][: len(sent[0])] == sent[0], (
         "the later request is the earlier one plus what was appended, part for part"
     )
-    assert ("user", json.dumps({"type": "text", "text": "the task, riding last"})) in (
-        sent[1]
+    assert any(
+        role == "user" and "the task, riding last" in part for role, part in sent[1]
     ), "delivered task text is history the later request carries"
+
+
+def test_a_text_only_user_message_rides_as_its_text_concatenated(tmp_path):
+    from PIL import Image
+
+    conversation = OpenAICompatConversation(
+        "sys", card=_tiny_card(4000), record_dir=tmp_path / "record"
+    )
+    conversation.add_user_text("the evidence\n")
+    conversation.add_user_text("the task")
+    assert conversation._wire_messages()[1] == {
+        "role": "user",
+        "content": "the evidence\nthe task",
+    }
+
+    image = tmp_path / "f.png"
+    Image.new("RGB", (8, 8)).save(image)
+    conversation.add_user_image(str(image))
+    content = conversation._wire_messages()[1]["content"]
+    assert [p["type"] for p in content] == ["text", "text", "image_url"]
+
+
+def _leased_conversation(tmp_path, monkeypatch):
+    """A local conversation whose requests and releases are recorded: each request's lease header, and each lease released."""
+    from types import SimpleNamespace
+
+    from locus.analysis.model import openai_compat
+
+    leases, released = [], []
+
+    def create(**params):
+        leases.append((params.get("extra_headers") or {}).get("x-locus-lease"))
+        return SimpleNamespace(
+            headers={"x-locus-request": "30fd3652c349"},
+            parse=lambda: _FakeStream(
+                [
+                    {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "drafted"},
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    },
+                    {
+                        "usage": {
+                            "prompt_tokens": 90,
+                            "completion_tokens": 10,
+                            "total_tokens": 100,
+                        }
+                    },
+                ]
+            ),
+        )
+
+    monkeypatch.setattr(
+        openai_compat, "release_lease", lambda url, lease: released.append(lease)
+    )
+    conversation = OpenAICompatConversation(
+        "sys", card=_tiny_card(4000), record_dir=tmp_path / "record"
+    )
+    conversation.client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                with_raw_response=SimpleNamespace(create=create)
+            )
+        )
+    )
+    return conversation, leases, released
+
+
+def test_held_calls_carry_one_lease_that_the_block_releases(tmp_path, monkeypatch):
+    conversation, leases, released = _leased_conversation(tmp_path, monkeypatch)
+    conversation.add_user_text("the evidence")
+    with pytest.raises(KeyboardInterrupt), conversation.held():
+        conversation.get_response()
+        with conversation.held():
+            conversation.add_user_text("now repair the citations")
+            conversation.get_response()
+        raise KeyboardInterrupt
+    assert len(leases) == 2 and leases[0] == leases[1] and leases[0]
+    assert released == [leases[0]], "released once, however the block ended"
+
+    conversation.add_user_text("outside any block")
+    conversation.get_response()
+    assert leases[-1] is None
+
+
+def test_a_held_block_that_sent_nothing_releases_nothing(tmp_path, monkeypatch):
+    conversation, _, released = _leased_conversation(tmp_path, monkeypatch)
+    with conversation.held():
+        pass
+    assert released == []
+
+
+def test_a_release_the_server_misses_is_said_and_raises_nothing(capsys):
+    from locus.analysis.model.openai_compat import release_lease
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    release_lease(f"http://127.0.0.1:{port}/v1", "a-lease")
+    said = capsys.readouterr().err
+    assert "releasing lease a-lease" in said and "did not answer it" in said
 
 
 def test_wire_anchored_used_prices_the_delta_since_the_response(tmp_path):

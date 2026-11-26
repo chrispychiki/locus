@@ -2,8 +2,9 @@
 
 Client and server share a filesystem: images travel as plain absolute paths and the server reads them from disk, so request size never bounds visual context. Contracts with the locus-mlx server (upstream mlx-vlm behind a thin operational layer), preserved exactly:
 
-- consecutive user text/images merge into one user message (the chat template expects a single interleaved user turn), and a tool's reply is one tool message: its text alone, or its text and images interleaved in order (the bundled server carries a tool message's images to the template, mlx/chat_turns.py);
-- the conversation only ever grows: every part is appended ahead of the call that sends it and stays, so each request's token sequence extends the last one's rather than rewriting its middle — the shape any server-side prefix cache reuses on, where one is enabled (analysis/README.md § Throughput, caching, concurrency);
+- consecutive user text/images merge into one user message (the chat template expects a single interleaved user turn), sent as its text concatenated when it holds no image, and a tool's reply is one tool message: its text alone, or its text and images interleaved in order (the bundled server carries a tool message's images to the template, mlx/chat_turns.py);
+- the conversation only ever grows: every part is appended ahead of the call that sends it and stays, so each request's token sequence extends the last one's rather than rewriting its middle — the shape the bundled server's held conversation reuses on (analysis/README.md § Throughput, caching, concurrency);
+- the calls inside `held()` carry one lease id (`x-locus-lease`), minted for the block, so the bundled server holds the conversation's cache between them, and the block's exit releases it (`POST /locus/release`) however the block ends, once a request has carried it;
 - thinking arrives as `reasoning` on the message (`reasoning_content` is read first for compatibility); every assistant turn replays with its thinking under both keys, and the server hands `reasoning_content` to the chat template, which renders the thinking of the turns since the conversation's last user message and, under the card's `chat_template_kwargs` preserve_thinking, every earlier turn's for Qwen and every earlier tool-call turn's for Gemma 4;
 - the default timeout is None — infinite — because local generation can outrun any fixed budget;
 - every request is counted before send and refused loud when the count plus max_tokens exceeds the card's context_tokens. The count is the server's own, run here by the server's own code over the request as it will be sent (mlx/count.py), so the refusal, context_remaining and pricing (budget.py) all read the number the server will report. The server enforces the same bound when MAX_KV_SIZE is set; the client refusal is the informative half, made before a doomed request waits on admission;
@@ -17,8 +18,12 @@ Payload persistence is inherited from the Conversation protocol layer — the re
 """
 
 import json
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+from locus.evidence.speak import say
 
 from .protocol import Conversation, DryRun, Response, json_schema_of, tool_parts
 
@@ -75,6 +80,22 @@ class OpenAICompatConversation(Conversation):
         self.dry_run = dry_run
         self.contents: list[dict] = []
         self._last_shape: tuple = (None, None)
+        self._lease: str | None = None
+        self._lease_sent = False
+
+    @contextmanager
+    def held(self):
+        """The calls inside carry one lease, which the block's exit releases once a request has carried it; nested, the outer lease covers them."""
+        if self._lease is not None:
+            yield
+            return
+        self._lease, self._lease_sent = uuid.uuid4().hex, False
+        try:
+            yield
+        finally:
+            lease, self._lease = self._lease, None
+            if self._lease_sent:
+                release_lease(self.base_url, lease)
 
     def _user_parts(self) -> list[dict]:
         if self.contents and self.contents[-1]["role"] == "user":
@@ -173,10 +194,17 @@ class OpenAICompatConversation(Conversation):
         ]
 
     def _wire_messages(self) -> list[dict]:
+        """The conversation as sent. A user message with no image rides as its text parts concatenated, as a text-only tool reply does: to the model, text parts are adjacent text, and upstream's server joins a text-only part list with spaces where it renders one holding an image with nothing between its parts."""
         messages = []
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
-        messages.extend(self.contents)
+        for message in self.contents:
+            content = message["content"]
+            if isinstance(content, list) and all(
+                part["type"] == "text" for part in content
+            ):
+                message = {**message, "content": "".join(p["text"] for p in content)}
+            messages.append(message)
         return messages
 
     def _request_params(self) -> dict:
@@ -278,8 +306,12 @@ class OpenAICompatConversation(Conversation):
             "line": "waiting for the server's admission",
         }
         # with_raw_response for the headers: x-locus-request, the server's telemetry id.
+        self._lease_sent = self._lease_sent or self._lease is not None
         raw = self.client.chat.completions.with_raw_response.create(
-            stream=True, stream_options={"include_usage": True}, **params
+            stream=True,
+            stream_options={"include_usage": True},
+            extra_headers={"x-locus-lease": self._lease} if self._lease else None,
+            **params,
         )
         server_request = raw.headers.get("x-locus-request")
         self.progress = {
@@ -389,10 +421,17 @@ class OpenAICompatConversation(Conversation):
         state = self._server_admission()
         if state is None:
             return line
-        return (
+        line = (
             f"{line}: it is serving {state['running']} request with "
             f"{state['waiting']} waiting, one at a time in arrival order"
         )
+        reserved = state.get("reserved")
+        if reserved and reserved["lease"] != self._lease:
+            line += (
+                f", the GPU reserved {reserved['seconds_left']}s more for another "
+                f"conversation's next turn"
+            )
+        return line
 
     def _server_admission(self) -> dict | None:
         return server_admission(self.base_url)
@@ -418,8 +457,34 @@ class OpenAICompatConversation(Conversation):
         return "stream"
 
 
+def release_lease(base_url: str, lease: str) -> None:
+    """Release a held conversation's lease at the card's server. The release changes nothing the analysis wrote, and a server that missed it frees the GPU itself once the reservation lapses, so a failure is said into the run's log and the run goes on to its end."""
+    from urllib.error import HTTPError, URLError
+    from urllib.request import Request, urlopen
+
+    url = base_url.rstrip("/").removesuffix("/v1") + "/locus/release"
+    request = Request(
+        url,
+        data=json.dumps({"lease": lease}).encode(),
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=10):
+            return
+    except HTTPError as error:
+        failed = f"refused it: {error.code} {error.read().decode(errors='replace')}"
+    except (URLError, OSError) as error:
+        failed = f"did not answer it ({error})"
+    say(
+        f"releasing lease {lease}: the server at {base_url} {failed}. If it holds the "
+        f"conversation, it keeps the GPU for the conversation's next turn until the "
+        f"reservation lapses (/health's admission.reserved says how long)."
+    )
+
+
 def server_health(base_url: str) -> dict | None:
-    """The server's /health right now — among it `loaded_model`, the repo it serves, and `admission` (`running`, `waiting`) — or None when nothing answers at the card's base_url: no server, or one still loading its weights."""
+    """The server's /health right now — among it `loaded_model`, the repo it serves, and `admission` (`running`, `waiting`, and `reserved` while the GPU is reserved for a held conversation's next turn) — or None when nothing answers at the card's base_url: no server, or one still loading its weights."""
     from urllib.error import URLError
     from urllib.request import urlopen
 

@@ -318,8 +318,7 @@ export function projectMarkdown(mirror, rootId) {
 			if (attrs.placeholder)
 				parts.push(`placeholder=${quoted(attrs.placeholder, LABEL_CAP)}`);
 			const value = node.props?.value ?? attrs.value;
-			if (value !== undefined)
-				parts.push(`value=${fieldValue(value)}`);
+			if (value !== undefined) parts.push(`value=${fieldValue(value)}`);
 			const checkable = /^(checkbox|radio)$/i.test(attrs.type || "");
 			const checked =
 				node.props?.checked ?? ("checked" in attrs ? true : undefined);
@@ -350,8 +349,7 @@ export function projectMarkdown(mirror, rootId) {
 			const parts = ["select"];
 			if (attrs.name) parts.push(`name=${shown(attrs.name, LABEL_CAP)}`);
 			const value = node.props?.value ?? attrs.value;
-			if (value !== undefined)
-				parts.push(`value=${fieldValue(value)}`);
+			if (value !== undefined) parts.push(`value=${fieldValue(value)}`);
 			const named = label(node);
 			if (named) parts.push(named.trim());
 			return `${withMarks(`[${parts.join(" ")}]`, marks)}${kids()}\n`;

@@ -10,6 +10,10 @@ PATCH, POOL = 16, 3
 CELL = PATCH * POOL
 
 
+def _counts(record):
+    return {"images": record["images"], "encoded": record["encoded"]}
+
+
 class TestEncodedSize:
     @pytest.mark.parametrize(
         "height,width", [(2160, 1152), (3000, 3000), (900 * 4, 1440 * 4), (14080, 750)]
@@ -43,6 +47,30 @@ class TestEncodedSize:
                 assert (h // CELL) * (w // CELL) <= gemma4.MAX_SOFT_TOKENS
 
 
+@pytest.mark.parametrize(
+    ("heads", "default", "step"),
+    [
+        (16, 2048, 2048),
+        (8, 2048, 4096),
+        (12, 2048, 2752),
+        (32, 2048, 2048),
+        (16, 4096, 4096),
+    ],
+)
+def test_the_prefill_step_clears_both_of_mlxs_table_free_routes(
+    tmp_path, heads, default, step
+):
+    """A model directory's config gives its query heads; the step is the default raised to the blocked pass's 1,024 queries and to the fused kernel's heads × ⌈queries / 32⌉ ≥ 1,024."""
+    import json
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"num_attention_heads": heads}})
+    )
+    got = gemma4.prefill_step(str(tmp_path), default)
+    assert got == step
+    assert got >= 1024 and heads * -(-got // 32) >= 1024
+
+
 class TestChunkAlignment:
     # Text, a 4-token image, text, a 3-token image, text.
     VISION = np.array([[0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0]], dtype=bool)
@@ -52,18 +80,40 @@ class TestChunkAlignment:
         assert not gemma4.cuts_an_image(self.VISION, 1)
         assert not gemma4.cuts_an_image(self.VISION, 5)
 
-    def test_a_chunk_ending_inside_an_image_moves_back_to_its_start(self):
-        assert gemma4.aligned_chunk_end(self.VISION, 3, 10) == 1
-        assert gemma4.aligned_chunk_end(self.VISION, 8, 10) == 7
+    def test_a_chunk_ending_inside_an_image_moves_forward_to_its_end(self):
+        assert gemma4.chunk_end(self.VISION, 3, 10) == 5
+        assert gemma4.chunk_end(self.VISION[:, :-1], 2, 9) == 5
 
-    def test_an_image_longer_than_the_chunk_at_its_start_is_taken_whole(self):
-        vision = self.VISION[:, 1:]
-        assert gemma4.aligned_chunk_end(vision, 2, 9) == 4
+    def test_a_remainder_shorter_than_the_step_joins_the_chunk_before_it(self):
+        assert gemma4.chunk_end(None, 4, 7) == 7
+        assert gemma4.chunk_end(None, 4, 8) == 4
+        assert gemma4.chunk_end(self.VISION, 6, 10) == 10
+
+    def test_a_prompt_shorter_than_the_step_is_one_chunk(self):
+        assert gemma4.chunk_end(None, 2048, 900) == 900
+
+    def test_no_chunk_but_a_prompts_only_one_is_shorter_than_the_step(self):
+        rng = np.random.default_rng(0)
+        for _ in range(300):
+            step = int(rng.integers(2, 12))
+            pieces = []
+            while sum(len(p) for p in pieces) < 60:
+                pieces.append([False] * int(rng.integers(1, 6)))
+                pieces.append([True] * int(rng.integers(1, 15)))
+            pieces.append([False] * int(rng.integers(1, 4)))
+            vision = np.array([[token for piece in pieces for token in piece]])
+            chunks = []
+            while vision.shape[1] > 1:
+                k = gemma4.chunk_end(vision, step, vision.shape[1] - 1)
+                assert not gemma4.cuts_an_image(vision, k)
+                chunks.append(k)
+                vision = vision[:, k:]
+            assert len(chunks) == 1 or min(chunks) >= step, (step, chunks)
 
     def test_an_image_running_past_the_limit_raises(self):
         vision = np.array([[1, 1, 1, 1]], dtype=bool)
         with pytest.raises(RuntimeError, match="no chunk boundary outside it"):
-            gemma4.aligned_chunk_end(vision, 2, 3)
+            gemma4.chunk_end(vision, 2, 3)
 
 
 class _Masks:
@@ -355,11 +405,29 @@ class TestImageAlignedPrefill:
         assert not any(vision[b - 1] and vision[b] for b in boundaries), (
             f"a chunk ended inside an image: {chunks}"
         )
+        assert min(chunks) >= STEP, f"a chunk shorter than the step: {chunks}"
         assert mx.allclose(logprobs, one_pass, atol=1e-4)
         for chunked, whole in zip(chunked_cache, cache):
             for got, ref in zip(_kv(chunked), _kv(whole)):
                 ref = ref[..., -got.shape[2] :, :]
                 assert mx.allclose(got, ref, atol=1e-4)
+
+    def test_a_prompt_without_images_folds_its_short_tail_and_stays_exact(
+        self, aligned_prefill
+    ):
+        model = _tiny_language_model()
+        length = 4 * STEP - 2
+        embeds = mx.random.normal((1, length, 64))
+        cache = model.make_cache()
+        logits = model(
+            mx.array([list(range(1, length + 1))]), inputs_embeds=embeds, cache=cache
+        ).logits[:, -1]
+        one_pass = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+        chunks = []
+        logprobs, _ = _prefill(aligned_prefill, model, embeds, {}, chunks)
+        assert chunks == [STEP, STEP, 2 * STEP - 3], chunks
+        assert mx.allclose(logprobs, one_pass, atol=1e-4)
 
     def test_a_chunk_cut_inside_an_image_is_what_the_comparison_catches(
         self, aligned_prefill, monkeypatch
@@ -415,15 +483,13 @@ class TestImageAlignedPrefill:
                 {"mm_token_type_ids": types},
             )
 
-    def test_an_apc_checkpoint_inside_an_image_raises(
-        self, aligned_prefill, monkeypatch
-    ):
+    def test_a_checkpoint_inside_an_image_raises(self, aligned_prefill, monkeypatch):
         monkeypatch.setattr(
             aligned_prefill.PromptProcessingBatch,
             "_next_apc_checkpoint_column",
             lambda self: 6,
         )
-        with pytest.raises(RuntimeError, match="APC checkpoint"):
+        with pytest.raises(RuntimeError, match="no chunk boundary outside it"):
             _prefill(
                 aligned_prefill,
                 _tiny_language_model(),
@@ -453,51 +519,111 @@ def _tiny_vision_model():
 
 
 @pytest.fixture
-def chunked_encode(monkeypatch):
+def per_image_encode(monkeypatch):
+    """Installs the per-image encode at a bound, each install over upstream's own call, and returns that call."""
     from mlx_vlm.models.gemma4.vision import VisionModel
 
     original = VisionModel.__dict__["__call__"]
     monkeypatch.setattr(VisionModel, "__call__", original)
 
-    def install(budget):
-        gemma4.install_vision_encode_chunking(budget)
+    def install(bound):
+        monkeypatch.setattr(VisionModel, "__call__", original)
+        gemma4.install_image_features(bound)
         return original
 
     return install
 
 
-class TestEncodeChunking:
-    def test_images_of_different_sizes_encode_as_one_call_would(self, chunked_encode):
+SIZES = [(96, 144), (144, 96), (48, 96), (96, 96)]
+
+
+class TestPerImageEncode:
+    def _images(self):
+        mx.random.seed(1)
+        return [mx.random.uniform(shape=(3, h, w)) for h, w in SIZES]
+
+    def test_images_of_different_sizes_encode_as_one_call_would(self, per_image_encode):
         model = _tiny_vision_model()
-        images = [
-            mx.random.uniform(shape=(3, h, w))
-            for h, w in [(96, 144), (144, 96), (48, 96)]
-        ]
-        original = chunked_encode(96 * 144)
+        images = self._images()
+        original = per_image_encode(10_000)
         whole = original(model, images)
         assert mx.array_equal(model(images), whole)
 
-    def test_a_stacked_batch_encodes_as_one_call_would(self, chunked_encode):
+    def test_a_stacked_batch_encodes_as_one_call_would(self, per_image_encode):
         model = _tiny_vision_model()
         stack = mx.random.uniform(shape=(3, 3, 96, 144))
-        original = chunked_encode(96 * 144)
+        original = per_image_encode(10_000)
         whole = original(model, stack)
-        chunked = model(stack)
-        assert chunked.shape == whole.shape
-        assert mx.allclose(chunked, whole, atol=1e-5)
+        alone = model(stack)
+        assert alone.shape == whole.shape
+        assert mx.allclose(alone, whole, atol=1e-5)
 
-    def test_a_budget_holding_every_image_takes_the_one_call(
-        self, chunked_encode, monkeypatch
-    ):
+    def test_an_image_already_encoded_is_not_encoded_again(self, per_image_encode):
+        from locus.analysis.mlx import image_features
+
         model = _tiny_vision_model()
-        images = [mx.random.uniform(shape=(3, 96, 144)) for _ in range(2)]
-        chunked_encode(10**9)
-        calls = []
-        monkeypatch.setattr(
-            gemma4, "image_groups", lambda *a: calls.append(a) or [(0, 2)]
-        )
-        model(images)
-        assert len(calls) == 1
+        images = self._images()
+        per_image_encode(10_000)
+        first = model(images[:3])
+        assert _counts(image_features.last_encode) == {"images": 3, "encoded": 3}
+        again = model([images[2], images[0], images[3]])
+        assert _counts(image_features.last_encode) == {"images": 3, "encoded": 1}
+        assert first.shape[1] == 6 + 6 + 2
+
+        per_image_encode(0)
+        assert mx.array_equal(again, model([images[2], images[0], images[3]]))
+
+    def test_an_image_kept_from_a_stacked_batch_serves_a_list(self, per_image_encode):
+        """The processor stacks same-sized images and lists mixed ones, so a first turn's screenshots arrive stacked and come back listed beside a pulled one of another size."""
+        from locus.analysis.mlx import image_features
+
+        model = _tiny_vision_model()
+        stack = mx.random.uniform(shape=(2, 3, 96, 144))
+        other = mx.random.uniform(shape=(3, 48, 96))
+        mixed = [stack[0], stack[1], other]
+
+        per_image_encode(0)
+        fresh = model(mixed)
+        per_image_encode(10_000)
+        model(stack)
+        assert _counts(image_features.last_encode) == {"images": 2, "encoded": 2}
+        assert mx.array_equal(model(mixed), fresh)
+        assert _counts(image_features.last_encode) == {"images": 3, "encoded": 1}
+
+    @pytest.mark.parametrize(
+        ("bound", "requests"),
+        [
+            (10_000, [[0, 1], [0, 1, 2, 3], [0, 1, 2, 3]]),
+            (10_000, [[3], [2, 1, 0], [1, 1, 3, 1]]),
+            (8, [[3], [0, 1, 2], [0, 1, 2], [3, 0], [2, 1, 0, 3]]),
+        ],
+    )
+    def test_what_was_kept_never_changes_what_a_request_is_handed(
+        self, per_image_encode, bound, requests
+    ):
+        """Each request is answered by an encode that keeps nothing and by one whose kept set holds what the requests before it left; the two agree bit for bit. Tokens per image are 6, 6, 2, 4, so the bound of 8 evicts a request's own earliest images while its later ones encode."""
+        model = _tiny_vision_model()
+        images = self._images()
+
+        def serve(at):
+            per_image_encode(at)
+            out = [model([images[i] for i in order]) for order in requests]
+            mx.eval(*out)
+            return out
+
+        for got, ref in zip(serve(bound), serve(0)):
+            assert mx.array_equal(got, ref)
+
+    def test_any_other_input_goes_to_upstream_as_it_came(self, per_image_encode):
+        model = _tiny_vision_model()
+        per_image_encode(10_000)
+        from locus.analysis.mlx import image_features
+
+        before = dict(image_features.last_encode)
+        positions = mx.zeros((1, 24, 2), dtype=mx.int32)
+        patches = mx.random.uniform(shape=(1, 24, 3 * 16 * 16))
+        model(patches, positions)
+        assert image_features.last_encode == before, "an input with position ids"
 
 
 TEMPLATE_MESSAGES = [
@@ -511,7 +637,7 @@ TEMPLATE_MESSAGES = [
     {"role": "user", "content": "What changed?"},
     {
         "role": "assistant",
-        "content": "",
+        "content": "Let me look.",
         "reasoning_content": "I should look.",
         "tool_calls": [
             {
@@ -536,7 +662,7 @@ TEMPLATE_MESSAGES = [
 
 
 class TestTemplateRepairs:
-    """Each change to Google's template, in the template the server renders: the two repairs against the format Google's own formatter writes, and a tool reply's parts in the order sent."""
+    """Each change to Google's template, in the template the server renders: the three repairs against the format Google's own formatter writes, and a tool reply's parts in the order sent."""
 
     @staticmethod
     def _render(template):
@@ -569,6 +695,14 @@ class TestTemplateRepairs:
         )
         assert rendered.count("<|image|>") == 2
 
+    def test_a_turns_text_renders_before_its_calls_and_the_turn_stays_open(self):
+        rendered = self._render(gemma4.canonical_template())
+        assert (
+            "I should look.<channel|>Let me look.<|tool_call>call:request_screenshots{}<tool_call|><|tool_response>"
+            in rendered
+        )
+        assert rendered.endswith('Now answer.<|"|>}<tool_response|><|channel>thought\n')
+
     def test_googles_template_unchanged_renders_each_differently(self):
         from pathlib import Path
 
@@ -585,6 +719,33 @@ class TestTemplateRepairs:
         assert "You read screenshots. <turn|>" in rendered
         assert "I should look.\n<channel|>" in rendered
         assert (
-            '\nNow answer.<|"|>}<tool_response|><|image|><|image|><|channel>thought'
+            '\nNow answer.<|"|>}<tool_response|><|image|><|image|>Let me look.<turn|>\n<|channel>thought'
             in rendered
         )
+
+
+class TestImageScatter:
+    def test_gemma3s_scatter_places_the_features_where_gemma4s_does(self):
+        from mlx_vlm.models.gemma3.gemma3 import masked_scatter as gemma3_scatter
+        from mlx_vlm.models.gemma4.gemma4 import masked_scatter as gemma4_scatter
+
+        ids = mx.array([[1, 9, 9, 2, 9, 3, 9, 9, 9]])
+        embeds = mx.random.normal((1, 9, 4)).astype(mx.bfloat16)
+        features = mx.random.normal((1, 6, 4)).astype(mx.bfloat16)
+        mask = mx.broadcast_to(mx.expand_dims(ids == 9, -1), embeds.shape)
+        placed = gemma3_scatter(embeds, mask, features)
+        assert mx.array_equal(placed, gemma4_scatter(embeds, mask, features)).item()
+        assert mx.array_equal(placed[0, 1:3], features[0, :2]).item()
+        assert mx.array_equal(placed[0, 3], embeds[0, 3]).item()
+
+    def test_the_install_rebinds_the_name_get_input_embeddings_reaches(
+        self, monkeypatch
+    ):
+        from mlx_vlm.models.gemma3 import gemma3 as gemma3_module
+        from mlx_vlm.models.gemma4 import gemma4 as gemma4_module
+
+        monkeypatch.setattr(
+            gemma4_module, "masked_scatter", gemma4_module.masked_scatter
+        )
+        gemma4.install_image_scatter()
+        assert gemma4_module.masked_scatter is gemma3_module.masked_scatter
