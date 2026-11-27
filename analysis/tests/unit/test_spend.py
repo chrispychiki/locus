@@ -449,10 +449,11 @@ def test_a_breach_mid_conversation_refuses_the_next_paid_call(
 
 
 def test_a_priced_card_declares_its_calls_billed(tmp_path):
-    from locus.analysis.model.cards import load_card
+    from _analysis_support import revised
+    from locus.analysis.model.cards import local_card
     from locus.analysis.model.openai_compat import OpenAICompatConversation
 
-    card = {**load_card("qwen3.6-35b-a3b-6bit"), "pricing": PRICES}
+    card = revised(local_card("qwen3.6-35b-a3b-6bit"), pricing=PRICES)
     conversation = OpenAICompatConversation(
         "sys", card=card, record_dir=tmp_path / "record"
     )
@@ -465,12 +466,12 @@ def test_a_priced_card_declares_its_calls_billed(tmp_path):
 
 def test_free_backends_never_touch_the_spend_layer(tmp_path, spend_isolation):
     from _analysis_support import ScriptedConversation
-    from locus.analysis.model.cards import load_card
+    from locus.analysis.model.cards import local_card
     from locus.analysis.model.openai_compat import OpenAICompatConversation
     from locus.analysis.model.protocol import Response
 
     local = OpenAICompatConversation(
-        "sys", card=load_card("qwen3.6-35b-a3b-6bit"), record_dir=tmp_path / "local"
+        "sys", card=local_card("qwen3.6-35b-a3b-6bit"), record_dir=tmp_path / "local"
     )
     assert local._billing() is None, "a card with no prices declares its calls free"
 

@@ -179,15 +179,15 @@ def _verify_processor(processor, family: str) -> None:
 @functools.cache
 def _family(model: str) -> str:
     """The family of the card naming `model`, which decides the patches the server installs for it (serve.FAMILY_PATCHES) and so how the count sizes and renders."""
-    from ..model.cards import load_card
+    from ..model.cards import local_card
 
-    return load_card(_slug(model))["family"]
+    return local_card(_slug(model)).family
 
 
 def _slug(model: str) -> str:
-    from ..model.cards import OPENAI_COMPATIBLE, model_id, models_speaking
+    from ..model.cards import LocalCard, cards_of, model_id
 
-    for name in models_speaking(OPENAI_COMPATIBLE):
+    for name in cards_of(LocalCard):
         if model_id(name) == model:
             return name
     raise ValueError(
@@ -473,20 +473,21 @@ def image_tokens(model: str, width: int, height: int) -> int:
 @functools.cache
 def _check_image_tokens(model: str) -> None:
     """Refuse the card whose image_tokens holds a value outside what the model's processor encodes: below the cost of the smallest image it encodes, or above the cost of the largest. Run once, the first time the model's processor sizes or costs an image (grid, processed_size, image_tokens), so every reader of the card's image_tokens has it checked before using it."""
-    from ..model.cards import load_card
+    from ..model.cards import card_file, local_card
 
     name = _slug(model)
     smallest, largest = _image_token_range(model)
     outside = {
         kind: value
-        for kind, value in load_card(name)["image_tokens"].items()
+        for kind, value in local_card(name).image_tokens.items()
         if not smallest <= value <= largest
     }
     if outside:
-        raise ValueError(
+        raise Refused(
             f"card {name!r} image_tokens {outside} is outside what {model}'s processor "
             f"encodes: its smallest image costs {smallest} tokens and its largest "
-            f"{largest}, start and end markers included — set each value within that range"
+            f"{largest}, start and end markers included — set each value within that range "
+            f"in {card_file(name)}"
         )
 
 

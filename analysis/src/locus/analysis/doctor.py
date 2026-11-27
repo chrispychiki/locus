@@ -8,7 +8,8 @@ Doctor checks the judgment-free invariants — facts with exactly one correct an
 - **Reclaim.** The db is a cache in front of the store, and every retention sweep hands the space it freed back to the disk — in incremental auto-vacuum mode, which a db created before that mode was set holds only after one full VACUUM. Doctor runs that conversion, refusing with the numbers when the disk cannot take it.
 - **Store drift.** The repo's declaration is the source of truth for the live deployment and a deploy reconciles the live state back to it, so live state that differs is drift that will silently revert. What "matches" means is owned by the store package's own doctor (store/scripts/doctor.js, beside the provision that converges it); this check runs that script against the live Cloudflare API and carries its verdict, each drifted setting named with the command that fixes it.
 - **Profile size.** The operator profile (`data/operator.md`) is read before every piece of work, so it has a hard byte cap (PROFILE_CAP_BYTES, declared here). Shrinking it takes judgment — consolidation — so doctor names the consolidate-notes skill and never touches the file.
-- **Price drift.** A Gemini card's declared per-token prices are what every billed call's ledger entry and every spend wall computes dollars from, and the provider can reprice under them. The check is spend.verify_prices — the same best-effort registry comparison every price report runs — swept here across every Gemini card: a mismatch is drift naming both numbers and the card to edit; an absent registry key or unreachable registry is honestly unverified, never unhealthy. A Gemini card declaring no pricing block at all is unhealthy outright — every paid call on it refuses at construction.
+- **Card roster.** Every analysis and every server boot reads the card roster (`config/cards/`), which reads only when every card in it is valid: one malformed card refuses every read. Doctor reads it and reports whether it reads; a refusal names the card's file and what is wrong.
+- **Price drift.** A Gemini card's declared per-token prices are what every billed call's ledger entry and every spend wall computes dollars from, and the provider can reprice under them. The check is spend.verify_prices — the same best-effort registry comparison every price report runs — swept here across every Gemini card: a mismatch is drift naming both numbers and the card to edit; an absent registry key or unreachable registry is honestly unverified, never unhealthy.
 
 Everything that takes judgment — what capture is costing, whether PII is leaking, whether the deployment is healthy in any semantic sense — belongs to the agent composing over the observability primitives (`ae`, `usage`, the store listings), never to a verb.
 
@@ -281,11 +282,27 @@ def _store_check(deployment_root: Path, bun_ok: bool) -> dict:
     }
 
 
-def _pricing_check() -> dict:
-    from .model.cards import GEMINI, PRICING_FIELDS, declared_pricing, models_speaking
+def _cards_check() -> dict:
+    from .model.cards import declared_models
+
+    try:
+        return {"check": "cards", "ok": True, "cards": declared_models()}
+    except Refused as refusal:
+        return {"check": "cards", "ok": False, "finding": str(refusal)}
+
+
+def _pricing_check(cards_ok: bool) -> dict:
+    from .model.cards import GeminiCard, cards_of, declared_pricing
     from .spend import verify_prices
 
-    models = models_speaking(GEMINI)
+    if not cards_ok:
+        return {
+            "check": "model_prices",
+            "ok": False,
+            "finding": "cannot check — the card roster does not read; fix the card "
+            "the cards check names and rerun doctor",
+        }
+    models = cards_of(GeminiCard)
     if not models:
         return {
             "check": "model_prices",
@@ -295,21 +312,7 @@ def _pricing_check() -> dict:
     cards = []
     ok = True
     for model in models:
-        prices = declared_pricing(model)
-        if prices is None:
-            ok = False
-            cards.append(
-                {
-                    "model": model,
-                    "status": "undeclared",
-                    "finding": "no pricing block — every paid call on this card refuses at construction",
-                    "fix": f"declare {list(PRICING_FIELDS)} (USD per million "
-                    f"tokens, from the model's pricing page) under "
-                    f"[pricing] in config/cards/{model}.toml",
-                }
-            )
-            continue
-        verdict = verify_prices(model, prices)
+        verdict = verify_prices(model, declared_pricing(model))
         if verdict["status"] == "drift":
             ok = False
             cards.append(
@@ -331,6 +334,7 @@ def run_doctor(deployment_root: Path, db: str | None, definition: dict) -> dict:
     from locus.evidence.clock import utc_stamp
 
     bun = _bun_check()
+    cards = _cards_check()
     checks = [
         bun,
         _browser_check(),
@@ -339,7 +343,8 @@ def run_doctor(deployment_root: Path, db: str | None, definition: dict) -> dict:
         _reclaim_check(db),
         _store_check(deployment_root, bun["ok"]),
         _profile_check(deployment_root),
-        _pricing_check(),
+        cards,
+        _pricing_check(cards["ok"]),
     ]
     return {
         "current_timestamp": utc_stamp(),

@@ -5,12 +5,12 @@ The count runs the patched functions in this process (count.py), so its renderin
 
 import pytest
 from locus.analysis.mlx import chat_turns, count
-from locus.analysis.model.cards import load_card
+from locus.analysis.model.cards import local_card
 from locus.evidence.refusal import Refused
 from mlx_vlm.server import openai
 from PIL import Image
 
-MODEL = load_card("qwen3.6-35b-a3b-6bit")["model"]
+MODEL = local_card("qwen3.6-35b-a3b-6bit").model
 VISION_BLOCK = "<|vision_start|><|image_pad|><|vision_end|>"
 REASONING = "the checkout button never received the click"
 

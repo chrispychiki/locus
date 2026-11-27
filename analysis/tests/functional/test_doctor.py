@@ -7,14 +7,14 @@ import shutil
 from pathlib import Path
 
 import pytest
-from _analysis_support import GEMINI, GEMINI_CLIENT, horizon_at
+from _analysis_support import GEMINI, horizon_at
 from _cli_support import deploy_at
 from _support import (
     FIXTURE,
     read_recording,
 )
 from locus.analysis.cli import main
-from locus.analysis.model.cards import models_speaking, pricing
+from locus.analysis.model.cards import GeminiCard, cards_of, declared_pricing
 from locus.evidence.db import connect
 from locus.evidence.derive import (
     VintageUnreadable,
@@ -316,12 +316,14 @@ def test_doctor_without_credentials_names_where_they_bank(
 
 REGISTRY = {
     f"gemini/{model}": {
-        "input_cost_per_token": pricing(model)["input_per_mtok"] / 1e6,
-        "cache_read_input_token_cost": pricing(model)["cached_input_per_mtok"] / 1e6,
-        "output_cost_per_token": pricing(model)["output_per_mtok"] / 1e6,
-        "output_cost_per_reasoning_token": pricing(model)["output_per_mtok"] / 1e6,
+        "input_cost_per_token": declared_pricing(model)["input_per_mtok"] / 1e6,
+        "cache_read_input_token_cost": declared_pricing(model)["cached_input_per_mtok"]
+        / 1e6,
+        "output_cost_per_token": declared_pricing(model)["output_per_mtok"] / 1e6,
+        "output_cost_per_reasoning_token": declared_pricing(model)["output_per_mtok"]
+        / 1e6,
     }
-    for model in models_speaking(GEMINI_CLIENT)
+    for model in cards_of(GeminiCard)
 }
 
 
@@ -352,33 +354,46 @@ def test_doctor_flags_price_drift_naming_both_numbers(tmp_path, capsys, monkeypa
     card = next(c for c in checks["model_prices"]["cards"] if c["model"] == GEMINI)
     assert card["status"] == "drift"
     (mismatch,) = card["mismatches"]
-    assert mismatch["declared_usd_per_mtok"] == pricing(GEMINI)["input_per_mtok"]
+    assert (
+        mismatch["declared_usd_per_mtok"] == declared_pricing(GEMINI)["input_per_mtok"]
+    )
     assert mismatch["registry_usd_per_mtok"] == pytest.approx(0.5)
     assert f"config/cards/{GEMINI}.toml" in card["fix"], (
         "the remedy is the declaration — the card is the price of record"
     )
 
 
-def test_doctor_flags_a_gemini_card_with_no_pricing_block_as_unhealthy(
+def test_a_card_that_refuses_is_the_cards_finding_and_every_check_still_runs(
     tmp_path, capsys, monkeypatch
 ):
-    """The undeclared card is the one state the registry sweep cannot reach — there is nothing to compare — and it is unhealthy outright: every paid call on it refuses at construction."""
+    """One malformed card refuses every read of the roster; doctor reports the refusal as the cards check's finding, naming the card's file, says the prices cannot be checked, and runs every other check."""
 
     healthy_surroundings(tmp_path, monkeypatch)
-    from _analysis_support import card_roster
+    from _analysis_support import LOCAL_CARD, card_body, card_roster
 
     card_roster(
         monkeypatch,
         tmp_path,
-        {"gemini-unpriced": 'conversation = "gemini"\ncontext_tokens = 1000\n'},
+        {"local-portless": card_body(LOCAL_CARD, base_url="http://127.0.0.1/v1")},
     )
 
     checks = run_doctor(capsys, clean=False)
-    (card,) = checks["model_prices"]["cards"]
+    assert checks["cards"]["ok"] is False
+    assert "local-portless.toml" in checks["cards"]["finding"]
+    assert "base_url" in checks["cards"]["finding"]
     assert checks["model_prices"]["ok"] is False
-    assert card["model"] == "gemini-unpriced"
-    assert card["status"] == "undeclared"
-    assert "config/cards/gemini-unpriced.toml" in card["fix"]
+    assert "cards check" in checks["model_prices"]["finding"]
+    others = {
+        "bun",
+        "browser",
+        "derivations",
+        "retention",
+        "reclaim",
+        "store",
+        "profile_size",
+    }
+    assert others <= checks.keys()
+    assert all(checks[name]["ok"] for name in others)
 
 
 def test_doctor_reports_unverifiable_prices_honestly(tmp_path, capsys, monkeypatch):

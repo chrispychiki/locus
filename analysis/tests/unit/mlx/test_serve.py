@@ -1568,7 +1568,7 @@ class TestGpuTracking:
 
 class TestUpstreamSamplerTripwire:
     def test_batched_sampler_draws_from_exactly_the_claimed_fields(self):
-        """The cards may claim top_k and not min_p because upstream's batched sampler is built from temperature/top_p/top_k/seed, beside three filters of its own that no card claims. When this fails, re-verify SUPPORTED_SAMPLING (cards.py) against the new sampler."""
+        """The cards may claim top_k and not min_p because upstream's batched sampler is built from temperature/top_p/top_k/seed, beside three filters of its own that no card claims. When this fails, re-verify Sampling (cards.py) against the new sampler."""
         import inspect
 
         from mlx_vlm.server.generation import _PositionedTargetSampler
@@ -1679,28 +1679,20 @@ class TestCardDerivation:
         assert env["MLX_VLM_THINKING_END_TOKEN"] == "<channel|>"
         assert "MLX_VLM_THINKING_START_TOKEN" not in serving_env("qwen3.6-35b-a3b-6bit")
 
-    def test_bind_from_card_parses_host_and_port(self):
-        from locus.analysis.mlx.serve import bind_from_card
+    def test_a_cards_bind_is_its_base_urls_host_and_port(self):
+        from _analysis_support import a_local_card
 
-        assert bind_from_card({"base_url": "http://127.0.0.1:9999/v1"}) == (
+        assert a_local_card(base_url="http://127.0.0.1:9999/v1").bind == (
             "127.0.0.1",
             9999,
         )
 
-    def test_bind_from_card_refuses_missing_or_portless_url(self):
-        from locus.analysis.mlx.serve import bind_from_card
-
-        with pytest.raises(ValueError, match="base_url"):
-            bind_from_card({})
-        with pytest.raises(ValueError, match="host and port"):
-            bind_from_card({"base_url": "http://127.0.0.1/v1"})
-
     def test_sole_bind_matches_every_bootable_card(self):
         from locus.analysis.mlx.serve import bind_for, sole_bind
-        from locus.analysis.model.cards import OPENAI_COMPATIBLE, models_speaking
+        from locus.analysis.model.cards import LocalCard, cards_of
 
         sole = sole_bind()
-        for name in models_speaking(OPENAI_COMPATIBLE):
+        for name in cards_of(LocalCard):
             assert bind_for(name) == sole
 
 
@@ -1762,9 +1754,11 @@ def test_the_boot_installs_every_patch_for_real(slug):
 
 
 def test_every_supported_family_has_its_patches():
-    from locus.analysis.model.cards import SUPPORTED_FAMILIES
+    from typing import get_args
 
-    assert set(serve.FAMILY_PATCHES) == SUPPORTED_FAMILIES
+    from locus.analysis.model.cards import Family
+
+    assert set(serve.FAMILY_PATCHES) == set(get_args(Family))
 
 
 COMMON_PATCHES = {
@@ -1816,12 +1810,12 @@ def test_the_boot_installs_every_patch_before_it_serves(
         shared_kv_attention,
         tool_calls,
     )
-    from locus.analysis.model.cards import load_card
+    from locus.analysis.model.cards import local_card
     from mlx_vlm.server import app as server_app
 
     for key, value in serve.serving_env(slug).items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setenv("MLX_VLM_PRELOAD_MODEL", load_card(slug)["model"])
+    monkeypatch.setenv("MLX_VLM_PRELOAD_MODEL", local_card(slug).model)
     installed = []
     bounds = []
 
@@ -1876,7 +1870,7 @@ def test_the_boot_installs_every_patch_before_it_serves(
     )
     assert installed[-1] == "serve_guarded"
     assert set(installed[1:-1]) == COMMON_PATCHES | family_patches
-    assert bounds == [load_card(slug)["context_tokens"]]
+    assert bounds == [local_card(slug).context_tokens]
 
 
 def test_a_shared_kv_difference_is_served_on_mlx_and_logged(monkeypatch, caplog):

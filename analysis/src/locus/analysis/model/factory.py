@@ -1,24 +1,14 @@
 """The only place a model name becomes a client.
 
-Every client has the same property: the model's context is the actual limit. Which client speaks to a card is the card's own `conversation` declaration, looked up in the registry here. A new client is a Conversation subclass (protocol.py) and one registry line. The analysis README says why the field is this narrow.
+Every client has the same property: the model's context is the actual limit. Which client speaks to a card is its `conversation` declaration, which picks the card's type (cards.py); the client is built from that type here. A new client is a Conversation subclass (protocol.py), a card type in cards.Card, and its case here and in every other reader that matches on a card's type. The analysis README says why the field is this narrow.
 """
 
-from .cards import (
-    GEMINI,
-    OPENAI_COMPATIBLE,
-    conversation,
-    load_card,
-    media_resolution,
-    thinking_level,
-)
+from typing import assert_never
+
+from .cards import GeminiCard, LocalCard, declared_card
 from .gemini import GeminiConversation
 from .openai_compat import OpenAICompatConversation
 from .protocol import Conversation
-
-CONVERSATIONS = {
-    GEMINI: GeminiConversation,
-    OPENAI_COMPATIBLE: OpenAICompatConversation,
-}
 
 
 def make_conversation(
@@ -26,15 +16,10 @@ def make_conversation(
 ) -> Conversation:
     """record_dir is where the conversation's transcript lands — stated by the motion that creates the conversation, beside the output it produces. There is no unrecorded model-bound conversation."""
     kwargs["record_dir"] = record_dir
-    client = conversation(model_name)
-    if client not in CONVERSATIONS:
-        raise ValueError(
-            f"card {model_name!r} names conversation {client!r}, which no client "
-            f"here speaks — the registry holds {sorted(CONVERSATIONS)}"
-        )
-    if client == GEMINI:
-        kwargs.setdefault("thinking_level", thinking_level(model_name))
-        kwargs.setdefault("media_resolution", media_resolution(model_name))
-        return GeminiConversation(model_name, system_prompt, **kwargs)
-    card = load_card(model_name)
-    return OpenAICompatConversation(system_prompt, card=card, **kwargs)
+    match declared_card(model_name):
+        case GeminiCard() as card:
+            return GeminiConversation(system_prompt, card=card, **kwargs)
+        case LocalCard() as card:
+            return OpenAICompatConversation(system_prompt, card=card, **kwargs)
+        case card:
+            assert_never(card)

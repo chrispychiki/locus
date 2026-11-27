@@ -6,10 +6,15 @@ from pathlib import Path
 import pytest
 from _analysis_support import (
     GEMINI,
+    GEMINI_CARD,
+    LOCAL_CARD,
+    card_body,
+    card_roster,
     install_offline_count,
+    revised,
 )
 from locus.analysis.model import Conversation
-from locus.analysis.model.cards import SUPPORTED_SAMPLING, load_card, thinking_levels
+from locus.analysis.model.cards import gemini_card, local_card
 from locus.analysis.model.factory import make_conversation
 from locus.analysis.model.gemini import (
     CACHE_READ_TTL_S,
@@ -19,6 +24,7 @@ from locus.analysis.model.gemini import (
 )
 from locus.analysis.model.openai_compat import OpenAICompatConversation
 from locus.analysis.model.protocol import DryRun, Response
+from locus.evidence.refusal import Refused
 
 
 @pytest.fixture(autouse=True)
@@ -41,70 +47,44 @@ def test_factory_dispatch(tmp_path):
     assert isinstance(local, OpenAICompatConversation)
     for conversation in (local, gemini):
         assert isinstance(conversation, Conversation)
-    with pytest.raises(ValueError, match="no card declares model"):
+    with pytest.raises(Refused, match="no card declares model"):
         make_conversation("qwen/qwen3.6-flash", "sys", record_dir=tmp_path / "record")
 
     # An unknown model must not just refuse — it must name the cards that do exist, or the agent has
     # nowhere to go from the error. The check is that every local card is listed, not which ones
     # they happen to be today: a test that pins the roster fails when a deployment adds a model,
     # which is the one thing adding a model must not do.
-    from locus.analysis.model.cards import declared_models, load_card
+    from locus.analysis.model.cards import declared_models, local_card
 
     local = []
     for name in declared_models():
         try:
-            load_card(name)
-        except ValueError:
+            local_card(name)
+        except Refused:
             continue
         local.append(name)
 
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(Refused) as refused:
         make_conversation("gpt-nonsense", "sys", record_dir=tmp_path / "record")
     assert all(name in str(refused.value) for name in local)
 
 
 def test_the_card_names_its_client(tmp_path, monkeypatch):
-    """A card's `conversation` declaration is the only thing that routes: a card named gemini-anything that names openai-compatible reaches that client at its base_url, a card named qwen-anything that names gemini is Gemini's, a card naming a client the registry lacks refuses naming the registry, and a card naming none refuses naming the field."""
-    from _analysis_support import card_roster
+    """A card's `conversation` declaration is the only thing that routes: a card named gemini-anything that names openai-compatible reaches that client at its base_url, and a card named qwen-anything that names gemini is Gemini's. A card naming a client no card type names, or none, refuses every read of the roster, naming the clients there are."""
     from locus.analysis.model import cards
-    from locus.analysis.model.factory import CONVERSATIONS
 
     card_roster(
         monkeypatch,
         tmp_path,
         {
-            "gemini-styled-local": (
-                'conversation = "openai-compatible"\n'
-                'model = "someone/model"\n'
-                'base_url = "http://127.0.0.1:9/v1"\n'
-                'family = "qwen3"\n'
-                "image_tokens = { activity_screenshots = 600, pulled_screenshots = 1200 }\n"
-                "thinking_budget = 1\n"
-                "max_tokens = 1\n"
-                "context_tokens = 1000\n"
-                "headroom = 0.8\n"
-                "[sampling]\n"
-                "temperature = 1.0\n"
-            ),
-            "qwen-styled-cloud": (
-                'conversation = "gemini"\n'
-                'thinking_levels = ["low"]\n'
-                "context_tokens = 1000\n"
-                "headroom = 0.5\n"
-                "max_output_tokens = 64\n"
-                "[pricing]\n"
-                "input_per_mtok = 1.0\ncached_input_per_mtok = 0.1\noutput_per_mtok = 2.0\n"
-            ),
-            "names-a-stranger": (
-                'conversation = "anthropic"\ncontext_tokens = 1000\nheadroom = 0.5\n'
-            ),
-            "names-nothing": "context_tokens = 1000\nheadroom = 0.5\n",
+            "gemini-styled-local": card_body(LOCAL_CARD, model="someone/model"),
+            "qwen-styled-cloud": card_body(GEMINI_CARD),
         },
     )
 
-    assert cards.conversation("gemini-styled-local") == cards.OPENAI_COMPATIBLE
-    assert cards.conversation("qwen-styled-cloud") == cards.GEMINI
-    assert cards.models_speaking(cards.OPENAI_COMPATIBLE) == ["gemini-styled-local"]
+    assert isinstance(cards.declared_card("gemini-styled-local"), cards.LocalCard)
+    assert isinstance(cards.declared_card("qwen-styled-cloud"), cards.GeminiCard)
+    assert cards.cards_of(cards.LocalCard) == ["gemini-styled-local"]
     conversation = make_conversation(
         "gemini-styled-local", "sys", record_dir=tmp_path / "record"
     )
@@ -121,25 +101,36 @@ def test_the_card_names_its_client(tmp_path, monkeypatch):
         ),
         GeminiConversation,
     )
-    with pytest.raises(ValueError) as stranger:
-        make_conversation("names-a-stranger", "sys", record_dir=tmp_path / "record")
+    with pytest.raises(Refused, match="not an openai-compatible card"):
+        local_card("qwen-styled-cloud")
+
+    card_roster(
+        monkeypatch,
+        tmp_path / "stranger",
+        {"names-a-stranger": card_body(GEMINI_CARD, conversation="anthropic")},
+    )
+    with pytest.raises(Refused) as stranger:
+        cards.declared_models()
     assert "anthropic" in str(stranger.value)
-    assert all(name in str(stranger.value) for name in CONVERSATIONS)
-    with pytest.raises(ValueError, match="declares no `conversation`"):
-        make_conversation("names-nothing", "sys", record_dir=tmp_path / "record")
-    with pytest.raises(ValueError, match="not an openai-compatible card"):
-        load_card("qwen-styled-cloud")
+    assert all(name in str(stranger.value) for name in ("gemini", "openai-compatible"))
+
+    card_roster(
+        monkeypatch,
+        tmp_path / "nothing",
+        {"names-nothing": card_body(GEMINI_CARD, conversation=None)},
+    )
+    with pytest.raises(Refused, match="conversation: not declared"):
+        cards.declared_models()
 
 
 def test_default_card_is_the_marked_card_and_nothing_else(tmp_path, monkeypatch):
     """The default card is the roster card marked `default = true` and nothing else: a key in the environment never picks it, declaration order never picks it, and no mark refuses only when the default is actually asked for. The roster's cross-card invariants refuse every read: two marks, a non-bool mark, a missing `model`, two cards declaring one model."""
-    from _analysis_support import card_roster
     from locus.analysis.model import cards
 
     roster = {
-        "gemini-a": "context_tokens = 1\n",
-        "local-a": "[sampling]\ntemperature = 1.0\n",
-        "local-b": "[sampling]\ntemperature = 1.0\n",
+        "gemini-a": card_body(GEMINI_CARD),
+        "local-a": card_body(LOCAL_CARD),
+        "local-b": card_body(LOCAL_CARD),
     }
     card_roster(monkeypatch, tmp_path, roster, default="local-b")
 
@@ -151,7 +142,7 @@ def test_default_card_is_the_marked_card_and_nothing_else(tmp_path, monkeypatch)
     unmarked = tmp_path / "unmarked"
     card_roster(monkeypatch, unmarked, roster)
     assert cards.declared_models() == sorted(roster), "an unmarked roster reads fine"
-    with pytest.raises(ValueError, match="no card declares `default = true`.*--model"):
+    with pytest.raises(Refused, match="no card declares `default = true`.*--model"):
         cards.default_card()
 
     twice = tmp_path / "twice"
@@ -161,7 +152,7 @@ def test_default_card_is_the_marked_card_and_nothing_else(tmp_path, monkeypatch)
         {**roster, "local-a": "default = true\n" + roster["local-a"]},
         default="local-b",
     )
-    with pytest.raises(ValueError, match="2 cards declare `default = true`"):
+    with pytest.raises(Refused, match="2 cards declare `default = true`"):
         cards.default_card()
 
     typoed = tmp_path / "typoed"
@@ -170,7 +161,7 @@ def test_default_card_is_the_marked_card_and_nothing_else(tmp_path, monkeypatch)
         typoed,
         {**roster, "local-b": 'default = "yes"\n' + roster["local-b"]},
     )
-    with pytest.raises(ValueError, match="`default` is a bool"):
+    with pytest.raises(Refused, match="default: Input should be a valid boolean"):
         cards.default_card()
 
     twins = tmp_path / "twins"
@@ -180,13 +171,13 @@ def test_default_card_is_the_marked_card_and_nothing_else(tmp_path, monkeypatch)
         {**roster, "local-b": 'model = "local-a"\n' + roster["local-b"]},
         default="local-a",
     )
-    with pytest.raises(ValueError, match="1:1"):
+    with pytest.raises(Refused, match="1:1"):
         cards.default_card()
 
     modelless = tmp_path / "modelless"
     directory = card_roster(monkeypatch, modelless, roster, default="local-b")
-    (directory / "local-a.toml").write_text("[sampling]\ntemperature = 1.0\n")
-    with pytest.raises(ValueError, match="declares no `model`"):
+    (directory / "local-a.toml").write_text(card_body(LOCAL_CARD))
+    with pytest.raises(Refused, match="model: Field required"):
         cards.default_card()
 
 
@@ -196,7 +187,7 @@ def test_openai_compat_merges_user_turns(tmp_path):
     image = tmp_path / "f.png"
     Image.new("RGB", (8, 8)).save(image)
     conversation = OpenAICompatConversation(
-        "sys", card=load_card("qwen3.6-35b-a3b-6bit"), record_dir=tmp_path / "record"
+        "sys", card=local_card("qwen3.6-35b-a3b-6bit"), record_dir=tmp_path / "record"
     )
     conversation.add_user_text("events:")
     conversation.add_user_image(str(image))
@@ -412,7 +403,7 @@ def test_dry_run_refuses_at_the_wire_after_persisting(tmp_path):
 
     local = OpenAICompatConversation(
         "sys",
-        card=load_card("qwen3.6-35b-a3b-6bit"),
+        card=local_card("qwen3.6-35b-a3b-6bit"),
         dry_run=True,
         record_dir=tmp_path / "local_payloads",
     )
@@ -430,8 +421,8 @@ def test_dry_run_refuses_at_the_wire_after_persisting(tmp_path):
     from locus.analysis.model.gemini import GeminiConversation
 
     gemini = GeminiConversation(
-        GEMINI,
         "sys",
+        card=gemini_card(GEMINI),
         dry_run=True,
         cache_path=tmp_path / "cache.db",
         record_dir=tmp_path / "gemini_payloads",
@@ -442,22 +433,14 @@ def test_dry_run_refuses_at_the_wire_after_persisting(tmp_path):
     assert (tmp_path / "gemini_payloads" / "1_answer_input.txt").exists()
 
 
-def test_cards_carry_only_supported_sampling_fields():
-    from locus.analysis.model.cards import OPENAI_COMPATIBLE, models_speaking
-
-    for name in models_speaking(OPENAI_COMPATIBLE):
-        card = load_card(name)
-        assert card["model"]
-        assert card["thinking_budget"] > 0
-        assert card["context_tokens"] > card["max_tokens"]
-        assert set(card["sampling"]) <= SUPPORTED_SAMPLING
-
-
 def _tiny_card(context_tokens):
-    card = json.loads(json.dumps(load_card("qwen3.6-35b-a3b-6bit")))
-    card["max_tokens"] = 64
-    card["context_tokens"] = context_tokens
-    return card
+    return revised(
+        local_card("qwen3.6-35b-a3b-6bit"),
+        max_tokens=64,
+        thinking_budget=32,
+        headroom=0.1,
+        context_tokens=context_tokens,
+    )
 
 
 def test_oversized_request_refused_before_send(tmp_path):
@@ -530,58 +513,6 @@ def test_an_image_is_sent_and_priced_as_the_file_is(tmp_path):
     assert conversation.image_tokens(str(image)) == offline_image_tokens(None, *size)
 
 
-def test_a_local_card_with_a_bare_image_tokens_value_is_refused(tmp_path, monkeypatch):
-    from _analysis_support import card_roster
-    from locus.analysis.model.cards import image_tokens
-
-    card_roster(
-        monkeypatch,
-        tmp_path,
-        {
-            "qwen-bare": (
-                'conversation = "openai-compatible"\n'
-                'model = "mlx-community/x"\n'
-                'base_url = "http://127.0.0.1:9/v1"\n'
-                'family = "qwen3"\n'
-                "image_tokens = 600\n"
-                "thinking_budget = 1\n"
-                "max_tokens = 1\n"
-                "context_tokens = 1000\n"
-                "headroom = 0.8\n"
-                "[sampling]\n"
-                "temperature = 1.0\n"
-            )
-        },
-    )
-    with pytest.raises(ValueError, match="activity_screenshots"):
-        image_tokens("qwen-bare")
-
-
-def test_local_cards_declare_family_image_tokens_and_endpoint():
-    # The server's memory bounds patch one family's modules; a card states its
-    # membership and each kind of screenshot's token count, so neither is an unstated
-    # assumption. The endpoint is the card's too: analysis dials it and the
-    # server binds it.
-    from locus.analysis.model.cards import SUPPORTED_FAMILIES
-
-    card = load_card("qwen3.6-35b-a3b-6bit")
-    assert card["family"] in SUPPORTED_FAMILIES
-    assert set(card["image_tokens"]) == {
-        "activity_screenshots",
-        "pulled_screenshots",
-    }
-    assert (
-        card["image_tokens"]["pulled_screenshots"]
-        > card["image_tokens"]["activity_screenshots"]
-        > 0
-    )
-    assert card["base_url"].startswith("http")
-    from urllib.parse import urlparse
-
-    parsed = urlparse(card["base_url"])
-    assert parsed.hostname and parsed.port
-
-
 def test_a_relative_model_directory_is_the_deployment_roots(tmp_path, monkeypatch):
     """A card naming a local directory by relative path names it under the deployment root its roster lives in, whatever the working directory — the one reading the server boots from and the count resolves by; a name no directory answers to is a Hub repo id, as upstream reads it."""
     from locus.analysis.model import cards
@@ -595,7 +526,7 @@ def test_a_relative_model_directory_is_the_deployment_roots(tmp_path, monkeypatc
         'base_url = "http://127.0.0.1:9/v1"\n'
         'family = "qwen3"\n'
         "image_tokens = { activity_screenshots = 600, pulled_screenshots = 1200 }\n"
-        "thinking_budget = 1\nmax_tokens = 1\ncontext_tokens = 1000\nheadroom = 0.8\n"
+        "thinking_budget = 1\nmax_tokens = 2\ncontext_tokens = 1000\nheadroom = 0.8\n"
         "[sampling]\ntemperature = 1.0\n"
     )
     (roster / "local.toml").write_text(f'model = "models/local-qwen"\n{body}')
@@ -604,119 +535,41 @@ def test_a_relative_model_directory_is_the_deployment_roots(tmp_path, monkeypatc
     monkeypatch.chdir(tmp_path)
 
     local = str(root / "models" / "local-qwen")
-    assert load_card("local")["model"] == local
+    assert local_card("local").model == local
     assert cards.model_id("local") == local, "every reader takes the resolved model"
-    assert load_card("hub")["model"] == "someone/hub-qwen"
+    assert local_card("hub").model == "someone/hub-qwen"
 
     (roster / "again.toml").write_text(f'model = "{local}"\n{body}')
-    with pytest.raises(ValueError, match="same model"):
-        load_card("local")
+    with pytest.raises(Refused, match="same model"):
+        local_card("local")
 
 
-def test_a_card_outside_the_served_family_is_refused(tmp_path, monkeypatch):
-
-    from _analysis_support import card_roster
-
-    card_roster(
-        monkeypatch,
-        tmp_path,
-        {
-            "llama-x": (
-                'conversation = "openai-compatible"\n'
-                'model = "someone/llama-x"\n'
-                'base_url = "http://127.0.0.1:9/v1"\n'
-                'family = "llama"\n'
-                "image_tokens = { activity_screenshots = 600, pulled_screenshots = 1200 }\n"
-                "thinking_budget = 1\n"
-                "max_tokens = 1\n"
-                "context_tokens = 1000\n"
-                "headroom = 0.8\n"
-                "[sampling]\n"
-                "temperature = 1.0\n"
-            )
-        },
-    )
-    with pytest.raises(ValueError, match="family"):
-        load_card("llama-x")
-
-
-def test_a_local_card_without_image_tokens_is_refused(tmp_path, monkeypatch):
-
-    from _analysis_support import card_roster
+def test_every_local_card_names_one_server_address(tmp_path, monkeypatch):
+    """A machine runs one local server, so the local cards' base_urls name one host and port, the address the server binds and every local card dials. Cards naming two refuse every read of the roster, naming each card's address; a Gemini card names none and is no part of it."""
+    from locus.analysis.model import cards
 
     card_roster(
         monkeypatch,
         tmp_path,
         {
-            "qwen-bare": (
-                'conversation = "openai-compatible"\n'
-                'model = "someone/qwen-bare"\n'
-                'base_url = "http://127.0.0.1:9/v1"\n'
-                'family = "qwen3"\n'
-                "thinking_budget = 1\n"
-                "max_tokens = 1\n"
-                "context_tokens = 1000\n"
-                "headroom = 0.8\n"
-                "[sampling]\n"
-                "temperature = 1.0\n"
-            )
+            "one": card_body(LOCAL_CARD, base_url="http://127.0.0.1:9/v1"),
+            "same": card_body(LOCAL_CARD, base_url="http://127.0.0.1:9/other"),
+            "paid": card_body(GEMINI_CARD),
         },
     )
-    with pytest.raises(ValueError, match="declares no image_tokens"):
-        load_card("qwen-bare")
-
-
-def test_a_local_card_without_base_url_is_refused(tmp_path, monkeypatch):
-
-    from _analysis_support import card_roster
+    assert local_card("one").bind == local_card("same").bind == ("127.0.0.1", 9)
 
     card_roster(
         monkeypatch,
-        tmp_path,
+        tmp_path / "split",
         {
-            "qwen-bare": (
-                'conversation = "openai-compatible"\n'
-                'model = "someone/qwen-bare"\n'
-                'family = "qwen3"\n'
-                "image_tokens = { activity_screenshots = 600, pulled_screenshots = 1200 }\n"
-                "thinking_budget = 1\n"
-                "max_tokens = 1\n"
-                "context_tokens = 1000\n"
-                "headroom = 0.8\n"
-                "[sampling]\n"
-                "temperature = 1.0\n"
-            )
+            "one": card_body(LOCAL_CARD, base_url="http://127.0.0.1:9/v1"),
+            "other": card_body(LOCAL_CARD, base_url="http://127.0.0.1:10/v1"),
         },
     )
-    with pytest.raises(ValueError, match="base_url"):
-        load_card("qwen-bare")
-
-
-def test_a_local_card_base_url_without_port_is_refused(tmp_path, monkeypatch):
-
-    from _analysis_support import card_roster
-
-    card_roster(
-        monkeypatch,
-        tmp_path,
-        {
-            "qwen-bare": (
-                'conversation = "openai-compatible"\n'
-                'model = "someone/qwen-bare"\n'
-                'base_url = "http://127.0.0.1/v1"\n'
-                'family = "qwen3"\n'
-                "image_tokens = { activity_screenshots = 600, pulled_screenshots = 1200 }\n"
-                "thinking_budget = 1\n"
-                "max_tokens = 1\n"
-                "context_tokens = 1000\n"
-                "headroom = 0.8\n"
-                "[sampling]\n"
-                "temperature = 1.0\n"
-            )
-        },
-    )
-    with pytest.raises(ValueError, match="explicit host and port"):
-        load_card("qwen-bare")
+    with pytest.raises(Refused, match="one local server") as split:
+        cards.declared_models()
+    assert "127.0.0.1:9" in str(split.value) and "127.0.0.1:10" in str(split.value)
 
 
 def test_request_within_context_passes_the_wire_boundary(tmp_path):
@@ -728,137 +581,282 @@ def test_request_within_context_passes_the_wire_boundary(tmp_path):
         conversation.get_response()
 
 
-@pytest.mark.parametrize(
-    "field",
-    [
-        "min_p = 0.05",  # accepted at the wire, dropped before the draw
-        "presence_context_size = 32768",  # the bundled server's penalty spans every generated token
-    ],
-)
-def test_card_claiming_unsupported_field_fails_loud(tmp_path, monkeypatch, field):
-    from _analysis_support import card_roster
-    from locus.analysis.model import cards
-
-    card_roster(
-        monkeypatch,
-        tmp_path,
-        {
-            "some-model": (
-                'conversation = "openai-compatible"\nmodel = "m"\n'
-                'base_url = "http://127.0.0.1:9/v1"\n'
-                'family = "qwen3"\n'
-                "image_tokens = { activity_screenshots = 600, pulled_screenshots = 1200 }\nthinking_budget = 1\n"
-                "[sampling]\n"
-                f"temperature = 1.0\n{field}\n"
-            )
-        },
-    )
-    name = field.split(" = ")[0]
-    with pytest.raises(ValueError, match=rf"{name}.*SUPPORTED_SAMPLING"):
-        cards.load_card("some-model")
-
-
 # The shipped card roster is the deployment's declaration, and pricing reads it before any model is called.
-# A card missing a composition fact would refuse every analysis priced against it, so the file is checked as a whole rather than one entry at a time.
 
 
-def test_every_declared_model_declares_what_composition_needs():
-    from locus.analysis.model.cards import context_tokens, declared_models, headroom
+def test_the_shipped_roster_reads_with_a_card_of_each_client():
+    """Every shipped card reads, and the shipped values hold what reading cannot: each local card states a sampling regime, and pulls ride a richer image than the pushed set."""
+    from locus.analysis.model.cards import (
+        GeminiCard,
+        LocalCard,
+        cards_of,
+        declared_models,
+    )
 
-    models = declared_models()
-    assert models, "a deployment with no declared model can analyze nothing"
-    for name in models:
-        assert context_tokens(name) > 0
-        assert 0 < headroom(name) <= 1, (
-            f"{name}'s headroom is a fraction of its context, not a token count"
-        )
+    assert declared_models(), "a deployment with no declared model can analyze nothing"
+    assert cards_of(GeminiCard), "the shipped roster declares a Gemini card"
+    local = cards_of(LocalCard)
+    assert local, "the bundled local backend needs at least one card"
+    for name in local:
+        card = local_card(name)
+        assert card.sampling, f"{name} declares an empty sampling block"
+        tokens = card.image_tokens
+        assert tokens["pulled_screenshots"] > tokens["activity_screenshots"]
 
 
 def test_a_model_with_no_card_is_named_loudly_not_guessed_at():
-    from locus.analysis.model.cards import context_tokens, declared_models
+    from locus.analysis.model.cards import declared_card, declared_models
 
-    with pytest.raises(ValueError, match="context_tokens"):
-        context_tokens("a-model-nobody-declared")
-    with pytest.raises(ValueError, match=declared_models()[0]):
-        context_tokens("a-model-nobody-declared")
-
-
-def test_every_shipped_local_card_states_only_what_the_engine_honors():
-    from locus.analysis.model.cards import (
-        SUPPORTED_SAMPLING,
-        declared_models,
-        load_card,
-    )
-
-    local = []
-    for name in declared_models():
-        try:
-            card = load_card(name)  # raises if it claims a field the sampler drops
-        except ValueError:
-            continue  # a cloud entry: composition facts only, no sampling
-        local.append(name)
-        assert card["sampling"], f"{name} declares an empty sampling block"
-        assert set(card["sampling"]) <= SUPPORTED_SAMPLING
-        assert card["model"], f"{name} names no repo to request"
-        assert card["base_url"], f"{name} names no endpoint to dial"
-    assert local, "the bundled local backend needs at least one card"
+    with pytest.raises(Refused, match="no card declares model"):
+        declared_card("a-model-nobody-declared")
+    with pytest.raises(Refused, match=declared_models()[0]):
+        declared_card("a-model-nobody-declared")
 
 
-def test_every_shipped_gemini_card_declares_a_valid_pricing_block():
-    """Every Gemini card bills, so every shipped one must carry the full validated price block — a card without it would refuse every conversation, and a card whose block slipped past validation would ledger wrong dollars."""
-    from locus.analysis.model.cards import (
-        GEMINI,
-        PRICING_FIELDS,
-        models_speaking,
-        pricing,
-    )
+# One fault each, on an otherwise whole card: (the card, the fields set over it, what the refusal names).
+CARD_FAULTS = {
+    "context_tokens missing": (LOCAL_CARD, {"context_tokens": None}, "context_tokens"),
+    "context_tokens zero": (LOCAL_CARD, {"context_tokens": 0}, "context_tokens"),
+    "context_tokens negative": (GEMINI_CARD, {"context_tokens": -5}, "context_tokens"),
+    "context_tokens a bool": (LOCAL_CARD, {"context_tokens": True}, "context_tokens"),
+    "context_tokens a fraction": (
+        LOCAL_CARD,
+        {"context_tokens": 1000.5},
+        "context_tokens",
+    ),
+    "max_tokens missing": (LOCAL_CARD, {"max_tokens": None}, "max_tokens"),
+    "max_output_tokens missing": (
+        GEMINI_CARD,
+        {"max_output_tokens": None},
+        "max_output_tokens",
+    ),
+    "headroom missing": (GEMINI_CARD, {"headroom": None}, "headroom"),
+    "headroom zero": (LOCAL_CARD, {"headroom": 0}, "headroom"),
+    "headroom over 1": (GEMINI_CARD, {"headroom": 1.5}, "headroom"),
+    "headroom a bool": (LOCAL_CARD, {"headroom": True}, "headroom"),
+    "a client no card type names": (
+        GEMINI_CARD,
+        {"conversation": "anthropic"},
+        "anthropic",
+    ),
+    "no client named": (
+        GEMINI_CARD,
+        {"conversation": None},
+        "conversation: not declared",
+    ),
+    "model not a word": (
+        LOCAL_CARD,
+        {"model": ["m"]},
+        "model: Input should be a valid string",
+    ),
+    "a name declared in the file": (LOCAL_CARD, {"name": "other"}, "`name`"),
+    "an unknown key": (
+        LOCAL_CARD,
+        {"thinking_marker": ["<a>", "</a>"]},
+        "thinking_marker",
+    ),
+    "a local card with a Gemini field": (
+        LOCAL_CARD,
+        {"media_resolution": {"pulled_screenshots": "high"}},
+        "media_resolution",
+    ),
+    "a Gemini card with a local field": (
+        GEMINI_CARD,
+        {"sampling": {"temperature": 1.0}},
+        "sampling",
+    ),
+    "pricing not a table": (GEMINI_CARD, {"pricing": 5}, "pricing"),
+    "a Gemini card without prices": (GEMINI_CARD, {"pricing": None}, "pricing"),
+    **{
+        f"a price of {price!r}": (
+            GEMINI_CARD,
+            {"pricing": {**GEMINI_CARD["pricing"], "output_per_mtok": price}},
+            "output_per_mtok",
+        )
+        for price in (-1.0, float("inf"), float("nan"), "1.0", True)
+    },
+    "thinking_budget missing": (
+        LOCAL_CARD,
+        {"thinking_budget": None},
+        "thinking_budget",
+    ),
+    "thinking_budget at max_tokens": (
+        LOCAL_CARD,
+        {"thinking_budget": 2, "max_tokens": 2},
+        "thinking_budget",
+    ),
+    "sampling missing": (LOCAL_CARD, {"sampling": None}, "sampling"),
+    "sampling not a table": (LOCAL_CARD, {"sampling": 1.0}, "sampling"),
+    "sampling a list": (LOCAL_CARD, {"sampling": ["temperature"]}, "sampling"),
+    "a sampling field the engine drops": (
+        LOCAL_CARD,
+        {"sampling": {"temperature": 1.0, "min_p": 0.05}},
+        "min_p.*Sampling",
+    ),
+    "a penalty window the engine ignores": (
+        LOCAL_CARD,
+        {"sampling": {"presence_context_size": 32768}},
+        "presence_context_size.*Sampling",
+    ),
+    "temperature a word": (
+        LOCAL_CARD,
+        {"sampling": {"temperature": "hot"}},
+        "temperature",
+    ),
+    "temperature negative": (
+        LOCAL_CARD,
+        {"sampling": {"temperature": -1.0}},
+        "temperature",
+    ),
+    "top_p over 1": (LOCAL_CARD, {"sampling": {"top_p": 1.5}}, "top_p"),
+    "top_k a fraction": (LOCAL_CARD, {"sampling": {"top_k": 1.5}}, "top_k"),
+    "a family the server does not bound": (LOCAL_CARD, {"family": "llama"}, "family"),
+    "family a list": (LOCAL_CARD, {"family": ["qwen3"]}, "family"),
+    "image_tokens missing": (LOCAL_CARD, {"image_tokens": None}, "image_tokens"),
+    "image_tokens a bare value": (LOCAL_CARD, {"image_tokens": 600}, "image_tokens"),
+    "image_tokens missing a kind": (
+        LOCAL_CARD,
+        {"image_tokens": {"activity_screenshots": 600}},
+        "image_tokens.pulled_screenshots",
+    ),
+    "base_url missing": (LOCAL_CARD, {"base_url": None}, "base_url"),
+    "base_url without a port": (
+        LOCAL_CARD,
+        {"base_url": "http://127.0.0.1/v1"},
+        "explicit host and port",
+    ),
+    "base_url with a word for a port": (
+        LOCAL_CARD,
+        {"base_url": "http://127.0.0.1:abc/v1"},
+        "explicit host and port",
+    ),
+    "base_url with a port out of range": (
+        LOCAL_CARD,
+        {"base_url": "http://127.0.0.1:99999/v1"},
+        "explicit host and port",
+    ),
+    "base_url with port 0": (
+        LOCAL_CARD,
+        {"base_url": "http://127.0.0.1:0/v1"},
+        "explicit host and port",
+    ),
+    "base_url not http": (
+        LOCAL_CARD,
+        {"base_url": "ftp://127.0.0.1:9/v1"},
+        "http",
+    ),
+    "base_url over https, which the bundled server does not speak": (
+        LOCAL_CARD,
+        {"base_url": "https://127.0.0.1:9/v1"},
+        "plain http",
+    ),
+    "base_url that does not parse": (
+        LOCAL_CARD,
+        {"base_url": "http://[::1/v1"},
+        "explicit host and port",
+    ),
+    "base_url not a word": (
+        LOCAL_CARD,
+        {"base_url": 5},
+        "base_url: Input should be a valid string",
+    ),
+    "thinking_markers one marker": (
+        LOCAL_CARD,
+        {"thinking_markers": ["<t>"]},
+        "thinking_markers",
+    ),
+    "chat_template_kwargs not a table": (
+        LOCAL_CARD,
+        {"chat_template_kwargs": "preserve_thinking"},
+        "chat_template_kwargs.*dictionary",
+    ),
+    "thinking_levels missing": (
+        GEMINI_CARD,
+        {"thinking_levels": None},
+        "thinking_levels",
+    ),
+    "thinking_levels empty": (GEMINI_CARD, {"thinking_levels": []}, "thinking_levels"),
+    "thinking_levels not words": (
+        GEMINI_CARD,
+        {"thinking_levels": ["low", 3]},
+        "thinking_levels",
+    ),
+    "thinking_level not among them": (
+        GEMINI_CARD,
+        {"thinking_level": "ultra"},
+        "thinking_level 'ultra'",
+    ),
+    **{
+        f"media_resolution {value!r}": (
+            GEMINI_CARD,
+            {"media_resolution": value},
+            "media_resolution",
+        )
+        for value in ("", 0, False, [])
+    },
+    "media_resolution an unknown kind": (
+        GEMINI_CARD,
+        {"media_resolution": {"default": "high"}},
+        "media_resolution.default",
+    ),
+    "media_resolution an unknown tier": (
+        GEMINI_CARD,
+        {"media_resolution": {"pulled_screenshots": "ultra"}},
+        "a tier is one of",
+    ),
+}
 
-    models = models_speaking(GEMINI)
-    assert models, "the shipped roster declares at least one Gemini card"
-    for name in models:
-        assert set(pricing(name)) == set(PRICING_FIELDS)
+
+@pytest.mark.parametrize("fault", list(CARD_FAULTS))
+def test_a_card_wrong_from_its_own_fields_refuses_every_read_naming_its_file(
+    tmp_path, monkeypatch, fault
+):
+    from locus.analysis.model.cards import declared_models
+
+    card, fields, names = CARD_FAULTS[fault]
+    card_roster(monkeypatch, tmp_path, {"fault": card_body(card, **fields)})
+    with pytest.raises(Refused, match=names) as refused:
+        declared_models()
+    assert "fault.toml" in str(refused.value)
 
 
-def test_a_gemini_card_without_prices_refuses_at_construction(tmp_path, monkeypatch):
-    """The wire always bills, so a card declaring no prices fails before anything is spent — never a conversation that prices every call at zero dollars past the walls and the ledger."""
-
-    from _analysis_support import card_roster
+def test_a_whole_card_of_either_client_reads(tmp_path, monkeypatch):
+    from locus.analysis.model.cards import declared_models
 
     card_roster(
         monkeypatch,
         tmp_path,
-        {
-            "gemini-unpriced": (
-                'conversation = "gemini"\n'
-                "context_tokens = 1000\n"
-                "headroom = 0.5\n"
-                "max_output_tokens = 64\n"
-            )
-        },
+        {"local": card_body(LOCAL_CARD), "gemini": card_body(GEMINI_CARD)},
     )
-    monkeypatch.setenv("GOOGLE_API_KEY", "banked")
+    assert declared_models() == ["gemini", "local"]
 
-    with pytest.raises(ValueError, match="pricing"):
-        make_conversation("gemini-unpriced", "sys", record_dir=tmp_path / "record")
+
+def test_a_card_that_is_not_toml_refuses_naming_its_file(tmp_path, monkeypatch):
+    from locus.analysis.model.cards import declared_models
+
+    card_roster(monkeypatch, tmp_path, {"broken": card_body(LOCAL_CARD)})
+    (tmp_path / "cards" / "broken.toml").write_text('model = "x\n')
+    with pytest.raises(Refused, match="broken.toml.*TOML"):
+        declared_models()
 
 
 def test_request_states_full_config_explicitly(tmp_path):
-    card = load_card("qwen3.6-35b-a3b-6bit")
+    card = local_card("qwen3.6-35b-a3b-6bit")
     thinking = OpenAICompatConversation(
         "sys", card=card, record_dir=tmp_path / "record"
     )
-    assert thinking.base_url == card["base_url"], (
+    assert thinking.base_url == card.base_url, (
         "the conversation dials the card's declared endpoint"
     )
     thinking.add_user_text("q")
     params = thinking._request_params()
-    assert params["model"] == card["model"]
-    for key, value in card["sampling"].items():
+    assert params["model"] == card.model
+    for key, value in card.sampling.items():
         sent = params.get(key, params["extra_body"].get(key))
         assert sent == value, f"{key} not stated on the wire"
     assert params["extra_body"]["enable_thinking"] is True
-    assert params["extra_body"]["thinking_budget"] == card["thinking_budget"]
-    assert params["max_tokens"] == card["max_tokens"]
+    assert params["extra_body"]["thinking_budget"] == card.thinking_budget
+    assert params["max_tokens"] == card.max_tokens
 
 
 class _FakeStream:
@@ -904,7 +902,7 @@ def _streaming_conversation(chunks, record_dir, captured=None, card=None):
         )
 
     conversation = OpenAICompatConversation(
-        "sys", card=card or load_card("qwen3.6-35b-a3b-6bit"), record_dir=record_dir
+        "sys", card=card or local_card("qwen3.6-35b-a3b-6bit"), record_dir=record_dir
     )
     conversation.client = SimpleNamespace(
         chat=SimpleNamespace(
@@ -1346,7 +1344,7 @@ def test_local_tool_reply_carries_its_screenshots_in_order(tmp_path):
 
 def test_local_request_carries_the_cards_template_options(tmp_path):
     """The card's chat_template_kwargs ride every request verbatim, in the field the model makers' serving examples pass them in, and the persisted config states them; a card declaring none sends none."""
-    card = load_card("qwen3.6-35b-a3b-6bit")
+    card = local_card("qwen3.6-35b-a3b-6bit")
     conversation = OpenAICompatConversation("sys", card=card, record_dir=tmp_path / "a")
     conversation.add_user_text("q")
     assert conversation.wire_request()["extra_body"]["chat_template_kwargs"] == {
@@ -1356,32 +1354,11 @@ def test_local_request_carries_the_cards_template_options(tmp_path):
         "preserve_thinking": True
     }
 
-    bare = {k: v for k, v in card.items() if k != "chat_template_kwargs"}
+    bare = revised(card, chat_template_kwargs={})
     plain = OpenAICompatConversation("sys", card=bare, record_dir=tmp_path / "b")
     plain.add_user_text("q")
     assert "chat_template_kwargs" not in plain.wire_request()["extra_body"]
     assert "chat_template_kwargs" not in plain._config_manifest()
-
-
-def test_a_card_declares_template_options_as_a_table(monkeypatch, tmp_path):
-    from _analysis_support import card_roster
-    from locus.analysis.model import cards
-
-    shipped = cards._card_file("qwen3.6-35b-a3b-6bit").read_text()
-    directory = card_roster(
-        monkeypatch,
-        tmp_path / "roster",
-        {
-            "local": shipped.replace(
-                "chat_template_kwargs = { preserve_thinking = true }",
-                'chat_template_kwargs = "preserve_thinking"',
-            ).replace("default = true\n", "")
-        },
-        default="local",
-    )
-    assert directory.exists()
-    with pytest.raises(ValueError, match="chat_template_kwargs.*table"):
-        cards.load_card("local")
 
 
 def test_gemini_tool_reply_rides_its_function_result_then_the_user_turn(tmp_path):
@@ -1842,7 +1819,7 @@ def test_a_reply_failing_schema_validation_still_stands_in_the_record(tmp_path):
 
 
 def test_persisted_meta_is_the_complete_config_record(tmp_path):
-    card = load_card("qwen3.6-35b-a3b-6bit")
+    card = local_card("qwen3.6-35b-a3b-6bit")
     conversation = OpenAICompatConversation(
         "sys", card=card, dry_run=True, record_dir=tmp_path
     )
@@ -1850,13 +1827,13 @@ def test_persisted_meta_is_the_complete_config_record(tmp_path):
     with pytest.raises(DryRun):
         conversation.get_response(label="probe")
     config = json.loads((tmp_path / "1_probe_meta.json").read_text())["config"]
-    for key, value in card["sampling"].items():
+    for key, value in card.sampling.items():
         assert config[key] == value, f"{key} absent from the artifact"
-    assert config["model"] == card["model"]
-    assert config["base_url"] == card["base_url"]
+    assert config["model"] == card.model
+    assert config["base_url"] == card.base_url
     assert config["enable_thinking"] is True
-    assert config["thinking_budget"] == card["thinking_budget"]
-    assert config["max_tokens"] == card["max_tokens"]
+    assert config["thinking_budget"] == card.thinking_budget
+    assert config["max_tokens"] == card.max_tokens
 
 
 def _cache_with(tmp_path, rows, key_fingerprint="fp-test"):
@@ -1954,16 +1931,16 @@ def test_gemini_rejects_bad_resolution(tmp_path):
 
     with pytest.raises(ValueError):
         GeminiConversation(
-            GEMINI,
             "sys",
+            card=gemini_card(GEMINI),
             media_resolution={"pulled_screenshots": "ultra"},
             cache_path=tmp_path / "cache.db",
             record_dir=tmp_path / "record",
         )
     with pytest.raises(ValueError):
         GeminiConversation(
-            GEMINI,
             "sys",
+            card=gemini_card(GEMINI),
             media_resolution={"default": "high"},
             cache_path=tmp_path / "cache.db",
             record_dir=tmp_path / "record",
@@ -1981,7 +1958,10 @@ def test_remote_storage_is_bounded_on_the_path_that_grows_it(tmp_path, monkeypat
     now = time.time()
     monkeypatch.setattr(gemini, "MAX_STORAGE_BYTES", 1500)
     conversation = GeminiConversation(
-        GEMINI, "sys", cache_path=tmp_path / "cache.db", record_dir=tmp_path / "record"
+        "sys",
+        card=gemini_card(GEMINI),
+        cache_path=tmp_path / "cache.db",
+        record_dir=tmp_path / "record",
     )
     conversation.cache = _cache_with(
         tmp_path,
@@ -2018,7 +1998,10 @@ def _gemini_with_uploads(tmp_path, upload):
     from locus.analysis.model.gemini import GeminiConversation
 
     conversation = GeminiConversation(
-        GEMINI, "sys", cache_path=tmp_path / "cache.db", record_dir=tmp_path / "record"
+        "sys",
+        card=gemini_card(GEMINI),
+        cache_path=tmp_path / "cache.db",
+        record_dir=tmp_path / "record",
     )
     conversation.client = SimpleNamespace(files=SimpleNamespace(upload=upload))
     return conversation
@@ -2077,14 +2060,20 @@ def _interaction(
     )
 
 
-def _interactions_conversation(tmp_path, replies, wire_log=None, **kwargs):
+def _interactions_conversation(
+    tmp_path, replies, wire_log=None, thinking_level=None, **kwargs
+):
+    """A Gemini conversation on the deployment's Gemini card, its wire scripted by `replies`; `thinking_level` stands in for the card's own."""
     from types import SimpleNamespace
 
     from locus.analysis.model.gemini import GeminiConversation
 
+    card = gemini_card(GEMINI)
+    if thinking_level is not None:
+        card = revised(card, thinking_level=thinking_level)
     conversation = GeminiConversation(
-        GEMINI,
         "sys",
+        card=card,
         cache_path=tmp_path / "cache.db",
         record_dir=tmp_path / "payloads",
         **kwargs,
@@ -2142,7 +2131,10 @@ def test_exhausted_thinking_retry_is_on_the_record(tmp_path):
 
     assert response.text == "the answer"
     assert wire[0]["generation_config"]["thinking_level"] == "high"
-    assert wire[1]["generation_config"]["thinking_level"] == thinking_levels(GEMINI)[0]
+    assert (
+        wire[1]["generation_config"]["thinking_level"]
+        == gemini_card(GEMINI).thinking_levels[0]
+    )
     assert wire[1]["generation_config"]["thinking_summaries"] == "none"
     assert "previous_interaction_id" not in wire[1], (
         "the retry re-runs against the same previous state, never the burned attempt"
@@ -2155,7 +2147,7 @@ def test_exhausted_thinking_retry_is_on_the_record(tmp_path):
     )
 
     meta = json.loads((tmp_path / "payloads" / "1_answer_meta.json").read_text())
-    assert meta["config"]["thinking_level"] == thinking_levels(GEMINI)[0], (
+    assert meta["config"]["thinking_level"] == gemini_card(GEMINI).thinking_levels[0], (
         "the recorded config is the one that produced the reply"
     )
     assert meta["config"]["interaction_id"] == "v1_good"
@@ -2187,7 +2179,7 @@ def test_unusable_reply_lands_its_reported_usage(tmp_path, spend_isolation):
                 interaction_id="v1_cut",
             ),
         ],
-        thinking_level=thinking_levels(GEMINI)[0],
+        thinking_level=gemini_card(GEMINI).thinking_levels[0],
     )
     conversation.add_user_text("q")
     with pytest.raises(UnusableReply, match="incomplete"):
@@ -2348,7 +2340,6 @@ def test_a_chained_reply_bills_every_request_and_sizes_by_the_last(
     the conversation's size is the final request's own count, read back from the
     interaction the next turn chains from."""
     from google.genai import _interactions_continuation as continuation
-    from locus.analysis.model.cards import context_tokens, max_output_tokens
     from locus.analysis.spend import read_ledger
 
     conversation = _interactions_conversation(tmp_path, [])
@@ -2397,7 +2388,9 @@ def test_a_chained_reply_bills_every_request_and_sizes_by_the_last(
     assert response.usage_metadata["total_tokens"] == 2807
     assert (
         conversation.context_remaining()
-        == context_tokens(GEMINI) - max_output_tokens(GEMINI) - 1507
+        == gemini_card(GEMINI).context_tokens
+        - gemini_card(GEMINI).max_output_tokens
+        - 1507
     ), "the summed total counts the conversation once per request"
     meta = json.loads((tmp_path / "payloads" / "1_answer_meta.json").read_text())
     assert meta["usage"]["final_hop"]["usage"]["total_tokens"] == 1507
@@ -2405,7 +2398,6 @@ def test_a_chained_reply_bills_every_request_and_sizes_by_the_last(
 
 def test_gemini_context_left_anchors_on_the_wire_usage(tmp_path, monkeypatch):
     from locus.analysis.model import gemini
-    from locus.analysis.model.cards import context_tokens, max_output_tokens
     from locus.analysis.model.gemini import image_tier_tokens
 
     conversation = _interactions_conversation(
@@ -2427,7 +2419,11 @@ def test_gemini_context_left_anchors_on_the_wire_usage(tmp_path, monkeypatch):
         conversation.context_remaining()
 
     conversation.get_response()
-    base = context_tokens(GEMINI) - max_output_tokens(GEMINI) - 5000
+    base = (
+        gemini_card(GEMINI).context_tokens
+        - gemini_card(GEMINI).max_output_tokens
+        - 5000
+    )
     assert conversation.context_remaining() == base, (
         "the anchor is the wire's total_tokens, not a part walk, and the next reply's "
         "ceiling counts as spent"
@@ -2454,26 +2450,18 @@ def test_gemini_context_left_anchors_on_the_wire_usage(tmp_path, monkeypatch):
 def test_gemini_sends_the_ceiling_its_room_reserves(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from _analysis_support import card_roster
     from locus.analysis.model.gemini import GeminiConversation
 
     card_roster(
         monkeypatch,
         tmp_path,
-        {
-            "card": (
-                'conversation = "gemini"\n'
-                'thinking_levels = ["low"]\n'
-                "context_tokens = 100000\n"
-                "headroom = 0.5\n"
-                "max_output_tokens = 2000\n"
-                "[pricing]\n"
-                "input_per_mtok = 1.0\ncached_input_per_mtok = 0.1\noutput_per_mtok = 2.0\n"
-            )
-        },
+        {"card": card_body(GEMINI_CARD, context_tokens=100000, max_output_tokens=2000)},
     )
     conversation = GeminiConversation(
-        "card", "sys", cache_path=tmp_path / "cache.db", record_dir=tmp_path / "record"
+        "sys",
+        card=gemini_card("card"),
+        cache_path=tmp_path / "cache.db",
+        record_dir=tmp_path / "record",
     )
     wire = []
     reply = _interaction("seen", usage={"total_tokens": 5000})
@@ -2490,38 +2478,29 @@ def test_gemini_sends_the_ceiling_its_room_reserves(tmp_path, monkeypatch):
     )
 
 
-def test_a_headroom_leaving_less_than_the_output_ceiling_is_refused_where_read(
+def test_a_headroom_leaving_less_than_the_output_ceiling_is_refused(
     tmp_path, monkeypatch
 ):
-    from _analysis_support import card_roster
-    from locus.analysis.model.cards import headroom
+    from locus.analysis.model.cards import declared_card
 
-    gemini_card = (
-        'conversation = "gemini"\n'
-        "context_tokens = 100000\n"
-        "headroom = {headroom}\n"
-        "max_output_tokens = 2000\n"
-    )
-    local_card = (
-        'conversation = "openai-compatible"\n'
-        "context_tokens = 100000\n"
-        "headroom = {headroom}\n"
-        "max_tokens = 2000\n"
-    )
-    card_roster(
-        monkeypatch,
-        tmp_path,
-        {
-            "gemini-fits": gemini_card.format(headroom=0.98),
-            "gemini-overclaimed": gemini_card.format(headroom=0.99),
-            "local-fits": local_card.format(headroom=0.98),
-            "local-overclaimed": local_card.format(headroom=0.99),
-        },
-    )
-    for client in ("gemini", "local"):
-        assert headroom(f"{client}-fits") == 0.98
-        with pytest.raises(ValueError, match="headroom"):
-            headroom(f"{client}-overclaimed")
+    for client, card, ceiling in (
+        ("gemini", GEMINI_CARD, "max_output_tokens"),
+        ("local", LOCAL_CARD, "max_tokens"),
+    ):
+        fields = {"context_tokens": 100000, ceiling: 2000}
+        card_roster(
+            monkeypatch,
+            tmp_path / client,
+            {"fits": card_body(card, headroom=0.98, **fields)},
+        )
+        assert declared_card("fits").headroom == 0.98
+        card_roster(
+            monkeypatch,
+            tmp_path / f"{client}-over",
+            {"overclaimed": card_body(card, headroom=0.99, **fields)},
+        )
+        with pytest.raises(Refused, match="headroom"):
+            declared_card("overclaimed")
 
 
 def test_gemini_turns_chain_statefully_and_send_only_the_delta(tmp_path):
@@ -2583,8 +2562,8 @@ def test_a_failed_call_leaves_its_content_pending(tmp_path):
     from locus.analysis.model.gemini import GeminiConversation
 
     conversation = GeminiConversation(
-        GEMINI,
         "sys",
+        card=gemini_card(GEMINI),
         cache_path=tmp_path / "cache.db",
         record_dir=tmp_path / "payloads",
     )
@@ -2792,7 +2771,7 @@ def test_a_failed_interaction_status_is_loud(tmp_path):
 
 def test_prefetch_is_a_noop_where_images_ride_as_paths(tmp_path):
     conversation = OpenAICompatConversation(
-        "sys", card=load_card("qwen3.6-35b-a3b-6bit"), record_dir=tmp_path / "record"
+        "sys", card=local_card("qwen3.6-35b-a3b-6bit"), record_dir=tmp_path / "record"
     )
     # A path backend has nothing to move; the path is not even touched.
     conversation.prefetch_images(["/nowhere/screenshot.png"])
@@ -2933,13 +2912,16 @@ def test_a_model_bound_backend_cannot_be_built_without_a_record_home(tmp_path):
     model-bound conversation runs unrecorded."""
     with pytest.raises(TypeError, match="record_dir"):
         OpenAICompatConversation(
-            "sys", card=load_card("qwen3.6-35b-a3b-6bit"), dry_run=True
+            "sys", card=local_card("qwen3.6-35b-a3b-6bit"), dry_run=True
         )
     from locus.analysis.model.gemini import GeminiConversation
 
     with pytest.raises(TypeError, match="record_dir"):
         GeminiConversation(
-            GEMINI, "sys", dry_run=True, cache_path=tmp_path / "cache.db"
+            "sys",
+            card=gemini_card(GEMINI),
+            dry_run=True,
+            cache_path=tmp_path / "cache.db",
         )
 
 

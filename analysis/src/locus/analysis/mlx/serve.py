@@ -46,7 +46,6 @@ import sys
 import threading
 import time
 import uuid
-from urllib.parse import urlparse
 
 from locus.evidence.refusal import Refused
 
@@ -71,15 +70,15 @@ SERVER_ENV = {
 }
 
 
-# The card owns which repo the server loads (`model`), the context it holds (`context_tokens` → MAX_KV_SIZE), the endpoint analysis dials (`base_url` → bind host/port), and the model's thinking markers when they aren't upstream's (`thinking_markers`); the server derives them all at boot, reading the card only through cards.load_card as analysis does, so what it serves, guards, and where it listens cannot drift from what analysis requests and prices.
+# The card owns which repo the server loads (`model`), the context it holds (`context_tokens` → MAX_KV_SIZE), the endpoint analysis dials (`base_url` → bind host/port), and the model's thinking markers when they aren't upstream's (`thinking_markers`); the server derives them all at boot, reading the card only through cards.local_card as analysis does, so what it serves, guards, and where it listens cannot drift from what analysis requests and prices.
 def serving_env(name: str) -> dict[str, str]:
     """The environment the bundled server serves the card `name` under, over what it inherits: the server's own settings (SERVER_ENV), the card's context as MAX_KV_SIZE, and the card's thinking markers when it declares them. The boot applies it to the server; the count (count.py) runs upstream under it, so both read the same settings."""
-    from locus.analysis.model.cards import load_card
+    from locus.analysis.model.cards import local_card
 
-    card = load_card(name)
-    env = {**SERVER_ENV, "MAX_KV_SIZE": str(card["context_tokens"])}
-    if "thinking_markers" in card:
-        start, end = card["thinking_markers"]
+    card = local_card(name)
+    env = {**SERVER_ENV, "MAX_KV_SIZE": str(card.context_tokens)}
+    if card.thinking_markers is not None:
+        start, end = card.thinking_markers
         env["MLX_VLM_THINKING_START_TOKEN"] = start
         env["MLX_VLM_THINKING_END_TOKEN"] = end
     return env
@@ -93,46 +92,36 @@ def undeclared_count_env(slug: str) -> list[str]:
     return sorted(key for key in COUNT_ENV if key in os.environ and key not in declared)
 
 
-def bind_from_card(card: dict) -> tuple[str, int]:
-    """Host and port the server binds, derived from the card's base_url — the same endpoint analysis dials."""
-    url = card.get("base_url")
-    if not isinstance(url, str) or not url:
-        raise ValueError(
-            "card declares no base_url — the endpoint analysis dials "
-            "(and this server binds) is the card's; declare it in the card's "
-            "file in config/cards/ under the deployment root"
-        )
-    parsed = urlparse(url)
-    if not parsed.hostname or parsed.port is None:
-        raise ValueError(
-            f"card base_url {url!r} must be an absolute URL with an explicit "
-            f"host and port so analysis and the server agree on one endpoint"
-        )
-    return parsed.hostname, parsed.port
-
-
 def bind_for(name: str) -> tuple[str, int]:
-    """Bind host/port for a card, read from it."""
-    from locus.analysis.model.cards import load_card
+    """The host and port the server binds for a card: its base_url's, the same endpoint analysis dials (LocalCard.bind)."""
+    from locus.analysis.model.cards import local_card
 
-    return bind_from_card(load_card(name))
+    return local_card(name).bind
+
+
+def print_bind() -> None:
+    """Print `host port` for the card named in argv, for start-server.sh; a refusal exits with its message."""
+    try:
+        host, port = bind_for(sys.argv[1])
+    except Refused as refusal:
+        raise SystemExit(str(refusal)) from None
+    print(host, port)
 
 
 def sole_bind() -> tuple[str, int]:
-    """The unique host:port among the openai-compatible cards.
+    """The host and port every openai-compatible card names (the roster holds them to one).
 
     Probe tools and readiness checks use this when no card is in hand: one resident model means one bind, and the card is still the owner of the number.
     """
-    from locus.analysis.model.cards import OPENAI_COMPATIBLE, models_speaking
+    from locus.analysis.model.cards import LocalCard, cards_of
 
-    binds = {bind_for(name) for name in models_speaking(OPENAI_COMPATIBLE)}
-    if len(binds) != 1:
-        raise ValueError(
-            f"bootable cards must share one bind address so probe tools can "
-            f"find the server without restating a port; found "
-            f"{sorted(binds) if binds else 'none'}"
+    local = cards_of(LocalCard)
+    if not local:
+        raise Refused(
+            "no openai-compatible card is declared in config/cards/, so there is no "
+            "local server address to reach — add one"
         )
-    return next(iter(binds))
+    return bind_for(local[0])
 
 
 # The routes this server answers, each at the paths upstream serves it on: chat completions, which
@@ -193,7 +182,7 @@ def install_log_handler() -> None:
 
 
 def serve_guarded(app, port: int, host: str = "127.0.0.1") -> None:
-    """Refuse to boot while another server process is alive (refuse_if_resident), then launch uvicorn. Host and port are the card's (bind_from_card); this function only enforces liveness and launches."""
+    """Refuse to boot while another server process is alive (refuse_if_resident), then launch uvicorn. Host and port are the card's (LocalCard.bind); this function only enforces liveness and launches."""
     refuse_if_resident(port, host)
     PIDFILE.parent.mkdir(parents=True, exist_ok=True)
     PIDFILE.write_text(str(os.getpid()))
@@ -1097,8 +1086,8 @@ def install_gemma4(context_tokens: int) -> None:
     )
 
 
-# Each supported family's own patches. The card loader refuses a card of any other family
-# (cards.SUPPORTED_FAMILIES).
+# Each supported family's own patches. A card of any other family is refused when the roster is
+# read (cards.Family).
 FAMILY_PATCHES = {"qwen3": install_qwen3, "gemma4": install_gemma4}
 
 
@@ -1118,18 +1107,15 @@ def main() -> None:
 def _boot() -> None:
     require_extra("mlx.core", "mlx_vlm", "uvicorn", "pillow_heif")
     install_log_handler()
-    from locus.analysis.model.cards import OPENAI_COMPATIBLE, load_card, models_speaking
+    from locus.analysis.model.cards import LocalCard, cards_of, local_card
 
     if len(sys.argv) != 2:
         raise SystemExit(
             f"usage: locus-mlx-serve <card name>; openai-compatible cards: "
-            f"{models_speaking(OPENAI_COMPATIBLE)}"
+            f"{cards_of(LocalCard)}"
         )
     slug = sys.argv[1]
-    try:
-        card = load_card(slug)
-    except ValueError as exc:
-        raise SystemExit(exc) from exc
+    card = local_card(slug)
     undeclared = undeclared_count_env(slug)
     if undeclared:
         raise SystemExit(
@@ -1145,11 +1131,8 @@ def _boot() -> None:
     mx.set_wired_limit(cap)
     mx.set_memory_limit(cap)
 
-    hf_repo = card["model"]
-    try:
-        host, port = bind_from_card(card)
-    except ValueError as exc:
-        raise SystemExit(exc) from exc
+    hf_repo = card.model
+    host, port = card.bind
     # Before any GPU work: the shared-KV check (gemma4) allocates gigabytes, which a boot that the
     # guard will refuse must not put beside the resident server.
     refuse_if_resident(port, host)
@@ -1166,7 +1149,7 @@ def _boot() -> None:
         os.environ[key] = value
     # Gemma 4's chunks are never shorter than the step, so the step is the model's own: high
     # enough for its query heads that every chunk keeps its scores out of memory (gemma4.py).
-    if card["family"] == "gemma4":
+    if card.family == "gemma4":
         from .gemma4 import prefill_step
 
         step = prefill_step(hf_repo, int(SERVER_ENV["PREFILL_STEP_SIZE"]))
@@ -1218,14 +1201,14 @@ def _boot() -> None:
     )
 
     # Last: Gemma 4's wraps PromptProcessingBatch.__init__, which the presence penalty verifies.
-    FAMILY_PATCHES[card["family"]](card["context_tokens"])
+    FAMILY_PATCHES[card.family](card.context_tokens)
 
     admission = Admission()
     install_gpu_tracking(admission)
     # After every other patch, over the request class, the batch constructor and the prefill step
     # as they leave them. Gemma 4's prefill is never shorter than its step (gemma4.chunk_end), so
     # a held conversation's turn prefills at least that much.
-    min_suffix = held_min_suffix(card["family"])
+    min_suffix = held_min_suffix(card.family)
     install_held_turns(min_suffix)
     logger.info(
         "held turns installed: a leased conversation's cache is held between its turns, a later "

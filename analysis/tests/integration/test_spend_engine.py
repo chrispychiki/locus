@@ -10,6 +10,7 @@ from _support import (
     best_slice,
     slice_bounds,
 )
+from locus.analysis.model.cards import LocalCard, cards_of
 from locus.analysis.spend import (
     SpendWall,
 )
@@ -99,6 +100,9 @@ def test_price_report_carries_dollars_for_a_priced_model(distilled_db, spend_iso
     assert block["verification"]["status"] == "unverified"
 
     free = price_payload(
-        conn, resolve_window(conn, [best_slice(conn)]), model="injected", **common
+        conn,
+        resolve_window(conn, [best_slice(conn)]),
+        model=cards_of(LocalCard)[0],
+        **common,
     )
     assert "pricing" not in free, "a free model's report has no dollar side"

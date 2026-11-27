@@ -4,7 +4,7 @@ import pytest
 import requests
 from locus.analysis.mlx.chat import loaded_model
 from PIL import Image
-from test_integration import CHAT, COLORS, TIMEOUT, chat, image_part
+from test_integration import CHAT, COLORS, SERVER, TIMEOUT, chat, image_part
 
 pytestmark = pytest.mark.family("gemma4")
 
@@ -26,7 +26,7 @@ def test_the_thinking_budget_ends_thinking_at_gemmas_own_marker():
     response = requests.post(
         CHAT,
         json={
-            "model": loaded_model(),
+            "model": loaded_model(SERVER),
             "messages": [
                 {
                     "role": "user",
@@ -41,8 +41,8 @@ def test_the_thinking_budget_ends_thinking_at_gemmas_own_marker():
     )
     response.raise_for_status()
     message = response.json()["choices"][0]["message"]
-    with count._serving(loaded_model()):
-        tokenizer = count._resources(loaded_model())[0].tokenizer
+    with count._serving(loaded_model(SERVER)):
+        tokenizer = count._resources(loaded_model(SERVER))[0].tokenizer
     thought = tokenizer.encode(message["reasoning"], add_special_tokens=False)
     assert len(thought) <= budget + 2, f"{len(thought)} tokens of thinking"
     assert "391" in message["content"]
@@ -67,7 +67,7 @@ def test_an_image_prompt_longer_than_a_prefill_chunk_is_read_in_order(tmp_path):
         }
     )
     body = {
-        "model": loaded_model(),
+        "model": loaded_model(SERVER),
         "messages": [{"role": "user", "content": parts}],
         "max_tokens": 2048,
         "enable_thinking": True,

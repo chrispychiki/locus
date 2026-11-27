@@ -129,10 +129,7 @@ def card(name: str | None) -> str:
     """The card an analysis runs on: the one named, which must be declared, or the deployment's default."""
     from .model.cards import declared_card, default_card
 
-    try:
-        if name is None:
-            return default_card()
-        declared_card(name)
-        return name
-    except ValueError as undeclared:
-        raise Refused(str(undeclared)) from None
+    if name is None:
+        return default_card()
+    declared_card(name)
+    return name

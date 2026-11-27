@@ -946,9 +946,9 @@ def test_screenshot_pricing_follows_the_card(tmp_path, capsys, monkeypatch):
     main(price)
     priced = read_output(capsys)
 
-    from locus.analysis.model.cards import image_tokens
+    from locus.analysis.model.cards import local_card
 
-    value = image_tokens(priced["model"])["activity_screenshots"]
+    value = local_card(priced["model"]).image_tokens["activity_screenshots"]
     turn1 = priced["turn1"]
     n = priced["n_activity_screenshots"]
     assert 0.9 * value * n < turn1["screenshot_tokens"] <= value * n, (
@@ -1371,7 +1371,7 @@ def serving_the_default_card(monkeypatch):
     from locus.analysis.model import openai_compat
     from locus.analysis.model.cards import declared_card
 
-    model = declared_card(LOCAL_CARD)["model"]
+    model = declared_card(LOCAL_CARD).model
     monkeypatch.setattr(
         openai_compat,
         "server_health",

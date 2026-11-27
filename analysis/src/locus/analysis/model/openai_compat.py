@@ -25,6 +25,7 @@ from typing import Any
 
 from locus.evidence.speak import say
 
+from .cards import LocalCard
 from .protocol import Conversation, DryRun, Response, json_schema_of, tool_parts
 
 NATIVE_PARAMS = {"temperature", "top_p", "presence_penalty"}
@@ -46,7 +47,7 @@ class OpenAICompatConversation(Conversation):
         self,
         system_prompt: str,
         *,
-        card: dict,
+        card: LocalCard,
         record_dir: str | Path,
         base_url: str | None = None,
         timeout: float | None = None,
@@ -58,25 +59,18 @@ class OpenAICompatConversation(Conversation):
         # The card owns the endpoint — the same base_url the bundled server binds at boot.
         # An explicit base_url is only for a caller that intentionally redirects (tests).
         if base_url is None:
-            try:
-                base_url = card["base_url"]
-            except KeyError:
-                raise ValueError(
-                    f"card for {card.get('name', card.get('model'))} declares "
-                    f"no base_url — the local endpoint is the card's to "
-                    f"declare"
-                ) from None
+            base_url = card.base_url
         self.client = OpenAI(base_url=base_url, api_key="unused", timeout=timeout)
         self.base_url = base_url
-        self.model = card["model"]
-        self.thinking_budget = card["thinking_budget"]
-        self.max_tokens = card["max_tokens"]
-        self.image_tokens_by_kind = dict(card["image_tokens"])
-        self.context_tokens = card["context_tokens"]
-        self.sampling = dict(card["sampling"])
-        self.template_options = dict(card.get("chat_template_kwargs", {}))
-        self.card_name = card.get("name", card["model"])
-        self.prices = card.get("pricing")
+        self.model = card.model
+        self.thinking_budget = card.thinking_budget
+        self.max_tokens = card.max_tokens
+        self.image_tokens_by_kind = dict(card.image_tokens)
+        self.context_tokens = card.context_tokens
+        self.sampling = dict(card.sampling)
+        self.template_options = dict(card.chat_template_kwargs)
+        self.card_name = card.name
+        self.prices = card.pricing
         self.dry_run = dry_run
         self.contents: list[dict] = []
         self._last_shape: tuple = (None, None)

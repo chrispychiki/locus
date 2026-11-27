@@ -13,8 +13,9 @@ PY="$ROOT/../.venv/bin/python"
 # Everything below resolves against this script's own clone, whatever the caller's cwd.
 cd "$ROOT"
 # Host and port come from the card's base_url — the same derivation boot uses.
-HOST="$("$PY" -c "from locus.analysis.mlx.serve import bind_for; print(bind_for('$1')[0])")"
-PORT="$("$PY" -c "from locus.analysis.mlx.serve import bind_for; print(bind_for('$1')[1])")"
+BIND="$("$PY" -c 'from locus.analysis.mlx.serve import print_bind; print_bind()' "$1")"
+HOST="${BIND% *}"
+PORT="${BIND#* }"
 PIDFILE="$("$PY" -c 'from locus.analysis.mlx.paths import PIDFILE; print(PIDFILE)')"
 LOG="$("$PY" -c 'from locus.analysis.mlx.paths import serve_log; print(serve_log())')"
 mkdir -p "$(dirname "$LOG")"

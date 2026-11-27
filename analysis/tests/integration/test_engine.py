@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 
 import pytest
-from _analysis_support import ScriptedConversation
+from _analysis_support import LOCAL_CARD, ScriptedConversation, card_body, card_roster
 from _support import (
     FakeRenderSession,
     best_slice,
@@ -92,6 +92,16 @@ def _wire(monkeypatch, conv, context_tokens=10_000_000):
         budget_mod, "cost_model_for", lambda name: (model, context_tokens, 1.0)
     )
     return model
+
+
+@pytest.fixture(autouse=True)
+def scripted_card(monkeypatch, tmp_path_factory):
+    """The analyses here run on `scripted`, a free card of the test's own roster whose conversation and cost model are doubles."""
+    card_roster(
+        monkeypatch,
+        tmp_path_factory.mktemp("roster"),
+        {"scripted": card_body(LOCAL_CARD)},
+    )
 
 
 _WIRE_RECORD = re.compile(r"\d+_.+_(input\.txt|response\.txt|thoughts\.txt|meta\.json)")

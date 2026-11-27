@@ -39,9 +39,9 @@ IMAGE_IN_PROMPT = {
 
 
 def family(card: str) -> str:
-    from locus.analysis.model.cards import load_card
+    from locus.analysis.model.cards import local_card
 
-    return load_card(card)["family"]
+    return local_card(card).family
 
 
 def chat(
@@ -53,7 +53,7 @@ def chat(
     stream=False,
 ):
     body = {
-        "model": loaded_model(),
+        "model": loaded_model(SERVER),
         "messages": messages,
         "max_tokens": max_tokens,
         "enable_thinking": enable_thinking,
@@ -149,7 +149,7 @@ def test_image_counting_and_color_via_schema(tmp_path):
     assert parsed["object_count"] == 4, f"model saw {parsed['object_count']} smileys"
     assert parsed["object_color"] == "red"
     assert response["usage"]["prompt_tokens"] - text_only_tokens == image_tokens(
-        loaded_model(), 400, 200
+        loaded_model(SERVER), 400, 200
     ), "prompt_tokens do not reflect the image's tokens — image not received"
 
 
@@ -381,7 +381,7 @@ def test_the_in_process_count_is_the_servers_count(tmp_path):
         },
     }
     body = {
-        "model": loaded_model(),
+        "model": loaded_model(SERVER),
         "messages": [
             {"role": "system", "content": "You read screenshots."},
             {
@@ -438,7 +438,7 @@ def pull_conversation(tmp_path) -> dict:
         "function": {"name": "request_screenshots", "arguments": "{}"},
     }
     return {
-        "model": loaded_model(),
+        "model": loaded_model(SERVER),
         "messages": [
             {"role": "system", "content": "You read screenshots."},
             {"role": "user", "content": "What color is the screen?"},
@@ -516,10 +516,10 @@ def test_every_turn_reaches_gemmas_template_as_it_was_sent(tmp_path):
 
 def test_a_conversation_is_served_as_composed_and_never_compacted(served_card):
     """Compaction would serve a conversation the client never composed — its head summarized, its max_tokens clamped to the context left — so a request that asks for it is refused, and one over the context limit is refused rather than compacted to fit."""
-    from locus.analysis.model.cards import load_card
+    from locus.analysis.model.cards import local_card
 
     body = {
-        "model": loaded_model(),
+        "model": loaded_model(SERVER),
         "messages": [{"role": "user", "content": "Say hi."}],
         "max_tokens": 16,
         "enable_thinking": False,
@@ -539,7 +539,7 @@ def test_a_conversation_is_served_as_composed_and_never_compacted(served_card):
         CHAT,
         json={
             **body,
-            "max_tokens": load_card(served_card)["context_tokens"],
+            "max_tokens": local_card(served_card).context_tokens,
         },
         timeout=TIMEOUT,
     )
@@ -551,13 +551,13 @@ def test_a_conversation_is_served_as_composed_and_never_compacted(served_card):
 
 def test_the_clients_pre_send_count_is_what_the_server_reports(tmp_path, served_card):
     """The client counts each request as it will send it (OpenAICompatConversation.wire_request), its own replay of the model's reply and thinking included, so before every call the count it refuses by and context_remaining reads is the number the server then reports."""
+    from _analysis_support import revised
     from locus.analysis.mlx.count import prompt_tokens
-    from locus.analysis.model.cards import load_card
+    from locus.analysis.model.cards import local_card
     from locus.analysis.model.openai_compat import OpenAICompatConversation
     from locus.analysis.prompts import request_screenshots_tool
 
-    card = load_card(served_card)
-    card.update(max_tokens=256, thinking_budget=128)
+    card = revised(local_card(served_card), max_tokens=256, thinking_budget=128)
     conversation = OpenAICompatConversation(
         "You read screenshots.", card=card, record_dir=tmp_path / "record"
     )
@@ -575,6 +575,9 @@ def test_the_clients_pre_send_count_is_what_the_server_reports(tmp_path, served_
         assert counted == response.usage_metadata["prompt_tokens"]
         for call in response.tool_calls:
             conversation.add_tool_result(call.id, "no screenshots in this test")
-        assert conversation.context_remaining() == card["context_tokens"] - card[
-            "max_tokens"
-        ] - prompt_tokens(conversation.wire_request(tools))
+        assert (
+            conversation.context_remaining()
+            == card.context_tokens
+            - card.max_tokens
+            - prompt_tokens(conversation.wire_request(tools))
+        )

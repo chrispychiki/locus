@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from _analysis_support import GEMINI_CARD, LOCAL_CARD, card_body, card_roster
 from _cli_support import (
     artifact,
     data_home,
@@ -324,30 +325,19 @@ def test_a_run_told_to_stop_leaves_a_last_word(capsys, tmp_path):
     assert "new run" in said
 
 
-def test_a_local_price_refuses_a_card_without_a_base_url(monkeypatch):
-    """A local card that declares no endpoint has no server to ask; the price says which card and what it lacks instead of dying on a missing key."""
-    from locus.analysis.analyses import Refused, _local_server
-
-    cards = {"local": {"conversation": "openai-compatible", "model": "m"}}
-    monkeypatch.setattr("locus.analysis.model.cards._cards", lambda: cards)
-    with pytest.raises(Refused, match="card 'local' declares no base_url"):
-        _local_server("local")
-
-
-def test_a_local_price_states_the_servers_admission(monkeypatch):
+def test_a_local_price_states_the_servers_admission(monkeypatch, tmp_path):
     """A local card's price report says how many requests its server has running and waiting when it serves the card's model, what it serves instead when it serves another, or that no server answers; a paid card's says none of it."""
     from locus.analysis.analyses import _local_server
     from locus.analysis.model import openai_compat
 
-    cards = {
-        "local": {
-            "conversation": "openai-compatible",
-            "model": "m",
-            "base_url": "http://h/v1",
+    card_roster(
+        monkeypatch,
+        tmp_path,
+        {
+            "local": card_body(LOCAL_CARD, model="m", base_url="http://h:80/v1"),
+            "paid": card_body(GEMINI_CARD, model="g"),
         },
-        "paid": {"conversation": "gemini", "model": "g"},
-    }
-    monkeypatch.setattr("locus.analysis.model.cards._cards", lambda: cards)
+    )
 
     def serving(model):
         health = {"loaded_model": model, "admission": {"running": 1, "waiting": 3}}
@@ -366,7 +356,7 @@ def test_a_local_price_states_the_servers_admission(monkeypatch):
     server = _local_server("local")
     assert not server["ready"]
     assert server["line"] == (
-        "; the server at http://h/v1 serves other, not this card's m — a run needs "
+        "; the server at http://h:80/v1 serves other, not this card's m — a run needs "
         "this card's server"
     )
 
@@ -374,5 +364,5 @@ def test_a_local_price_states_the_servers_admission(monkeypatch):
     server = _local_server("local")
     assert not server["ready"]
     assert server["line"] == (
-        "; no server answers at http://h/v1 — a run needs one serving"
+        "; no server answers at http://h:80/v1 — a run needs one serving"
     )

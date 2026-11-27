@@ -16,6 +16,7 @@ from _analysis_support import (
 )
 from locus.analysis import budget
 from locus.analysis.budget import CostModel, Count, price_payload, window_payload
+from locus.analysis.model.cards import gemini_card
 from locus.analysis.select_screenshots import screenshot_moments
 from locus.analysis.window import resolve_window, slice_pieces
 from locus.evidence.db import connect
@@ -176,7 +177,7 @@ def _price(conn, sids, budget_tokens, model=None, **kwargs):
     return price_payload(
         conn,
         resolve_window(conn, sids),
-        model="injected",
+        model=LOCAL_CARD,
         prompts=_prompts,
         site_contexts={"site": SITE},
         cost_model=model or _model(),
@@ -269,10 +270,10 @@ def _local(conn, sids, moments, tools=(TOOL,)):
 
 def test_each_local_screenshot_is_priced_from_its_own_moments_viewport(conn):
     """The replayer resizes its frame at every Meta and ViewportResize, so a mid-slice resize changes the viewport of every later screenshot. Each is drawn at the size the card's activity value gives its own viewport, and the server counts that size."""
-    from locus.analysis.model.cards import image_tokens
+    from locus.analysis.model.cards import local_card
 
     _resize(conn, 1, 3_000, 1366, 917)
-    value = image_tokens(LOCAL_CARD)["activity_screenshots"]
+    value = local_card(LOCAL_CARD).image_tokens["activity_screenshots"]
     counted = _local(conn, [1], {1: [2_000, 4_500]})
     assert counted.screenshot_tokens == offline_image_tokens(
         None, *budget.image_geometry("any", 390, 663, value)
@@ -306,7 +307,6 @@ def test_gemini_text_is_counted_by_counttokens_and_screenshots_at_their_tier(
     conn, monkeypatch
 ):
     from locus.analysis.model import gemini
-    from locus.analysis.model.cards import media_resolution
 
     monkeypatch.setattr(gemini, "count_text_tokens", lambda model, texts: _words(texts))
     model, _, _ = budget.cost_model_for(GEMINI)
@@ -323,7 +323,7 @@ def test_gemini_text_is_counted_by_counttokens_and_screenshots_at_their_tier(
         site_contexts={"site": SITE},
         moments=moments,
     )
-    tiers = media_resolution(GEMINI)
+    tiers = gemini_card(GEMINI).media_resolution
     tier = tiers.get("activity_screenshots", tiers.get("pulled_screenshots"))
     assert counted == Count(
         _words(texts),
@@ -357,9 +357,9 @@ def test_gemini_counts_every_measured_set_at_once(conn, monkeypatch):
         context_tokens=context,
         headroom=1.0,
     )
-    from locus.analysis.model.cards import media_resolution
+    from locus.analysis.model.cards import gemini_card
 
-    tiers = media_resolution(GEMINI)
+    tiers = gemini_card(GEMINI).media_resolution
     tier = gemini.image_tier_tokens(
         tiers.get("activity_screenshots", tiers.get("pulled_screenshots"))
     )
@@ -447,7 +447,7 @@ def test_each_measured_set_is_priced_as_its_own_window(conn):
     price_payload(
         conn,
         resolve_window(conn, [1, 2]),
-        model="injected",
+        model=LOCAL_CARD,
         prompts=prompts,
         site_contexts={"site": SITE},
         cost_model=_model(),

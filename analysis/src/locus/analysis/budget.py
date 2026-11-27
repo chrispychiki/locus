@@ -227,13 +227,13 @@ def _local_count(model: str) -> Callable[..., list[Count]]:
 
 
 def _gemini_count(model: str) -> Callable[..., list[Count]]:
-    """A Gemini card's payloads counted by the free countTokens API — Gemini's own arithmetic, so exact — with each activity-screenshot flat at the tier it rides (the card's activity_screenshots tier, falling back to its pulled_screenshots tier): within a tier an image's cost is independent of its pixels (gemini.py owns the per-tier numbers). Every set is composed first, then all are counted at once (gemini.count_texts). The tool declaration the run's request carries (~100 tokens — measured +98 on the single-slice request_screenshots shape) stays uncounted: the SDK's countTokens refuses a tools config on the Developer API, and a hand formula for its serialization would trade exact for a guess, so a billed turn-1 runs that constant over the price."""
-    from .model.cards import media_resolution, model_id
+    """A Gemini card's payloads counted by the free countTokens API — Gemini's own arithmetic, so exact — with each activity-screenshot flat at the tier it rides (cards.screenshot_tier): within a tier an image's cost is independent of its pixels (gemini.py owns the per-tier numbers). Every set is composed first, then all are counted at once (gemini.count_texts). The tool declaration the run's request carries (~100 tokens — measured +98 on the single-slice request_screenshots shape) stays uncounted: the SDK's countTokens refuses a tools config on the Developer API, and a hand formula for its serialization would trade exact for a guess, so a billed turn-1 runs that constant over the price."""
+    from .model.cards import gemini_card, screenshot_tier
     from .model.gemini import count_texts, image_tier_tokens
 
-    tiers = media_resolution(model)
+    card = gemini_card(model)
     per_screenshot = image_tier_tokens(
-        tiers.get("activity_screenshots", tiers.get("pulled_screenshots"))
+        screenshot_tier(card.media_resolution, pushed=True)
     )
 
     def count(conn, sets, site_contexts) -> list[Count]:
@@ -249,7 +249,7 @@ def _gemini_count(model: str) -> Callable[..., list[Count]]:
             )
             n_screenshots = sum(len(timestamps) for timestamps in moments.values())
             payloads.append((texts, n_screenshots, n_events))
-        text_tokens = count_texts(model_id(model), [texts for texts, _, _ in payloads])
+        text_tokens = count_texts(card.model, [texts for texts, _, _ in payloads])
         return [
             Count(tokens, n_screenshots * per_screenshot, n_events)
             for tokens, (_, n_screenshots, n_events) in zip(text_tokens, payloads)
@@ -260,12 +260,18 @@ def _gemini_count(model: str) -> Callable[..., list[Count]]:
 
 def cost_model_for(model: str) -> tuple[CostModel, int, float]:
     """(CostModel, context_tokens, headroom) for a model name, either client."""
-    from .model.cards import OPENAI_COMPATIBLE, context_tokens, conversation, headroom
+    from typing import assert_never
 
-    context, room = context_tokens(model), headroom(model)
-    if conversation(model) == OPENAI_COMPATIBLE:
-        return CostModel(_local_count(model)), context, room
-    return CostModel(_gemini_count(model)), context, room
+    from .model.cards import GeminiCard, LocalCard, declared_card
+
+    match card := declared_card(model):
+        case LocalCard():
+            count = _local_count(model)
+        case GeminiCard():
+            count = _gemini_count(model)
+        case _:
+            assert_never(card)
+    return CostModel(count), card.context_tokens, card.headroom
 
 
 def _pricing_block(model: str, turn1_total: int) -> dict:

@@ -36,7 +36,7 @@ def _unservable_platform() -> str | None:
 def _served_card() -> str | None:
     """The card whose model the local server holds, or None when no server answers. Asked at the address every local card's base_url names (serve.sole_bind), so these tests run against the server analysis talks to. A server holding a model no card declares fails loud."""
     from locus.analysis.mlx.serve import sole_bind
-    from locus.analysis.model.cards import OPENAI_COMPATIBLE, model_id, models_speaking
+    from locus.analysis.model.cards import LocalCard, cards_of, model_id
 
     host, port = sole_bind()
     try:
@@ -46,7 +46,7 @@ def _served_card() -> str | None:
         return None
     if not loaded:
         return None
-    for name in models_speaking(OPENAI_COMPATIBLE):
+    for name in cards_of(LocalCard):
         if model_id(name) == loaded:
             return name
     raise RuntimeError(f"the local server holds {loaded}, which no card declares")
@@ -80,7 +80,7 @@ def served_card() -> str:
 
 
 def pytest_collection_modifyitems(config, items):
-    from locus.analysis.model.cards import OPENAI_COMPATIBLE, load_card, models_speaking
+    from locus.analysis.model.cards import LocalCard, cards_of, local_card
 
     here = [i for i in items if Path(i.path).is_relative_to(Path(__file__).parent)]
     reason = _unservable_platform()
@@ -90,7 +90,7 @@ def pytest_collection_modifyitems(config, items):
         if served is None:
             reason = (
                 "the bundled mlx server is not running — boot it on a local card "
-                f"({', '.join(models_speaking(OPENAI_COMPATIBLE))}) with "
+                f"({', '.join(cards_of(LocalCard))}) with "
                 "`uv run locus-mlx-serve <card name>` (free, local weights)"
             )
     for item in here:
@@ -98,7 +98,7 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.skip(reason=reason))
             continue
         family = item.get_closest_marker("family")
-        if family is not None and family.args[0] != load_card(served)["family"]:
+        if family is not None and family.args[0] != local_card(served).family:
             item.add_marker(
                 pytest.mark.skip(
                     reason=f"a {family.args[0]} test; the server holds {served}"

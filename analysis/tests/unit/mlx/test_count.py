@@ -4,14 +4,15 @@ The image pins were measured on the live server, each the prompt_tokens one imag
 """
 
 import pytest
+from _analysis_support import revised
 from locus.analysis import budget
 from locus.analysis.mlx import count
-from locus.analysis.model.cards import load_card
+from locus.analysis.model.cards import local_card
 from locus.evidence.refusal import Refused
 from PIL import Image
 
-CARD = load_card("qwen3.6-35b-a3b-6bit")
-MODEL = CARD["model"]
+CARD = local_card("qwen3.6-35b-a3b-6bit")
+MODEL = CARD.model
 
 SERVER_MEASURED = [
     ((1, 1), 66),
@@ -157,7 +158,7 @@ def test_the_processor_encodes_from_its_smallest_image_to_its_budget():
 
 
 def test_gemma4_encodes_up_to_its_largest_trained_budget():
-    gemma = load_card("gemma-4-26b-a4b-6bit")["model"]
+    gemma = local_card("gemma-4-26b-a4b-6bit").model
     assert count._cell_budget(gemma) == 1120
     assert count._image_token_range(gemma) == (3, 1122)
 
@@ -166,18 +167,18 @@ def test_a_card_value_outside_what_the_processor_encodes_is_refused(monkeypatch)
     from locus.analysis.model import cards
 
     for value in (65, 16387):
-        outside = {**CARD["image_tokens"], "pulled_screenshots": value}
+        outside = {**CARD.image_tokens, "pulled_screenshots": value}
         monkeypatch.setattr(
             cards,
-            "load_card",
-            lambda name, table=outside: {**CARD, "image_tokens": table},
+            "local_card",
+            lambda name, table=outside: revised(CARD, image_tokens=table),
         )
         count._check_image_tokens.cache_clear()
         with pytest.raises(
-            ValueError, match="smallest image costs 66 tokens and its largest 16386"
+            Refused, match="smallest image costs 66 tokens and its largest 16386"
         ):
             count._check_image_tokens(MODEL)
-    monkeypatch.setattr(cards, "load_card", lambda name: CARD)
+    monkeypatch.setattr(cards, "local_card", lambda name: CARD)
     count._check_image_tokens.cache_clear()
     count._check_image_tokens(MODEL)
 

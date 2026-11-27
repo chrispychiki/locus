@@ -7,14 +7,13 @@ from pathlib import Path
 
 import pytest
 from locus.analysis.ground.claims import Claim, ClaimType, TimestampComponents
-from locus.analysis.model.cards import GEMINI as GEMINI_CLIENT
-from locus.analysis.model.cards import models_speaking
+from locus.analysis.model.cards import GeminiCard, cards_of, gemini_card
 from locus.analysis.model.protocol import Conversation
 
 REPO = Path(__file__).resolve().parents[2]
 
 # The deployment's Gemini model, from the card that owns the id.
-GEMINI = models_speaking(GEMINI_CLIENT)[0]
+GEMINI = cards_of(GeminiCard)[0]
 
 
 def card_roster(
@@ -33,6 +32,65 @@ def card_roster(
         (directory / f"{name}.toml").write_text(body)
     monkeypatch.setattr(cards_module, "cards_dir", lambda: directory)
     return directory
+
+
+# A valid whole card of each client, for a test to override the one field it is about (card_body).
+LOCAL_CARD = {
+    "conversation": "openai-compatible",
+    "base_url": "http://127.0.0.1:9/v1",
+    "family": "qwen3",
+    "image_tokens": {"activity_screenshots": 600, "pulled_screenshots": 1200},
+    "thinking_budget": 1,
+    "max_tokens": 2,
+    "context_tokens": 1000,
+    "headroom": 0.8,
+    "sampling": {"temperature": 1.0},
+}
+GEMINI_CARD = {
+    "conversation": "gemini",
+    "thinking_levels": ["low"],
+    "context_tokens": 1000,
+    "headroom": 0.5,
+    "max_output_tokens": 64,
+    "pricing": {
+        "input_per_mtok": 1.0,
+        "cached_input_per_mtok": 0.1,
+        "output_per_mtok": 2.0,
+    },
+}
+
+
+def revised(card, **fields):
+    """`card` with `fields` set over it, read again by the roster's own check — a card the roster would refuse is refused here too."""
+    from locus.analysis.model.cards import card_from
+
+    return card_from(
+        card.name, {**card.model_dump(exclude={"name"}, exclude_none=True), **fields}
+    )
+
+
+def a_local_card(name: str = "local", **fields):
+    """A whole local card built in code, as the roster would read it: LOCAL_CARD with `fields` set over it."""
+    from locus.analysis.model.cards import card_from
+
+    return card_from(name, {"model": name, **LOCAL_CARD, **fields})
+
+
+def card_body(card: dict, **fields) -> str:
+    """A card's TOML: `card` with `fields` set over it, a field set to None left out."""
+    import json
+
+    def value(v) -> str:
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, dict):
+            return "{ " + ", ".join(f"{k} = {value(x)}" for k, x in v.items()) + " }"
+        if isinstance(v, (str, list)):
+            return json.dumps(v)
+        return repr(v)
+
+    merged = {k: v for k, v in {**card, **fields}.items() if v is not None}
+    return "".join(f"{k} = {value(v)}\n" for k, v in merged.items())
 
 
 def remark_default(
@@ -255,8 +313,8 @@ def paid_conversation(tmp_path, replies, wire_log=None):
     from locus.analysis.model.gemini import GeminiConversation
 
     conversation = GeminiConversation(
-        GEMINI,
         "sys",
+        card=gemini_card(GEMINI),
         cache_path=tmp_path / "cache.db",
         record_dir=tmp_path / "payloads",
     )

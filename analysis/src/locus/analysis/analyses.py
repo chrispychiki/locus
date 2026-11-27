@@ -208,28 +208,29 @@ def _headlined(price: dict, model: str) -> dict:
 
 def _local_server(model: str) -> dict | None:
     """A local card's server, as the price report states it: `ready` when it answers serving the card's model, else what answers instead — nothing, or another model, since every local card dials the same endpoint. None for a paid card."""
-    from .model.cards import OPENAI_COMPATIBLE, conversation, declared_card
+    from typing import assert_never
+
+    from .model.cards import GeminiCard, LocalCard, declared_card
     from .model.openai_compat import server_health
 
-    if conversation(model) != OPENAI_COMPATIBLE:
-        return None
-    declared = declared_card(model)
-    base_url = declared.get("base_url")
-    if not base_url:
-        raise Refused(
-            f"card '{model}' declares no base_url — the OpenAI-compatible endpoint "
-            "the local backend dials; declare it in the card's file under config/cards/"
-        )
+    match declared := declared_card(model):
+        case LocalCard():
+            pass
+        case GeminiCard():
+            return None
+        case _:
+            assert_never(declared)
+    base_url = declared.base_url
     health = server_health(base_url)
     serving = None if health is None else health.get("loaded_model")
     admission = None if health is None else health.get("admission")
-    ready = serving == declared["model"]
+    ready = serving == declared.model
     if health is None:
         line = f"; no server answers at {base_url} — a run needs one serving"
     elif not ready:
         line = (
             f"; the server at {base_url} serves {serving}, not this card's "
-            f"{declared['model']} — a run needs this card's server"
+            f"{declared.model} — a run needs this card's server"
         )
     elif admission is None:
         line = f"; the server at {base_url} serves this card's model"

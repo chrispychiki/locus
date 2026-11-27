@@ -1,6 +1,6 @@
 """One-shot probe of the local MLX server: send a prompt, print the reply.
 
-The hand check that the server answers, that an image lands, that a schema comes back — one request, one exit. It is not how analysis calls the server: it sends no sampling, so every omitted field falls to upstream's own defaults (the checkpoint's generation config, then upstream's schema), which makes it a view of raw upstream behavior. The model is whatever the server has loaded (asked once via /health) and stated explicitly in the request. Image paths anywhere in the prompt are sent as images (client and server share a filesystem). Target is the card's endpoint (sole_bind from the analysis card's base_url); LOCUS_MLX_URL overrides.
+The hand check that the server answers, that an image lands, that a schema comes back — one request, one exit. It is not how analysis calls the server: it sends no sampling, so every omitted field falls to upstream's own defaults (the checkpoint's generation config, then upstream's schema), which makes it a view of raw upstream behavior. The model is whatever the server has loaded (asked once via /health) and stated explicitly in the request. Image paths anywhere in the prompt are sent as images (client and server share a filesystem). Target is the address every local card's base_url names (sole_bind); LOCUS_MLX_URL overrides.
 
 Usage:
     locus-mlx-chat --prompt "what is in /abs/path/image.png?"

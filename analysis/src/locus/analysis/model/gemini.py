@@ -6,21 +6,20 @@ The conversation is stateful at the server (store=true, each turn chaining previ
 What the model sees does not change with the transport shape: every turn re-reads (and re-bills) the whole conversation, and the record persisted at the protocol layer is the full conversation as this client holds it.
 Anything a successful call carried is history by construction: the server's copy of the conversation holds it (previous_interaction_id), and the record keeps it for the same reason.
 
-Image cost is per-part media resolution, flat within a tier whatever the pixels (GEMINI_IMAGE_TOKENS, the Gemini 4 and Gemini 3 token table from https://ai.google.dev/gemini-api/docs/media-resolution). The card's media_resolution is a table, {kind: tier} — `activity_screenshots` for images added with the pushed flag, `pulled_screenshots` for everything else. A table with no `activity_screenshots` rides its `pulled_screenshots` tier for every image; a table with no `pulled_screenshots` rides the API's default tier for pulls. Appending parts never perturbs an earlier turn's bytes, so implicit prefix caching is unaffected by anything a later turn adds; cached-token counts arrive in the usage record and the discount is dollars, never context.
+Image cost is per-part media resolution, flat within a tier whatever the pixels (GEMINI_IMAGE_TOKENS, the Gemini 4 and Gemini 3 token table from https://ai.google.dev/gemini-api/docs/media-resolution). The card's media_resolution is a table, {kind: tier} — `activity_screenshots` for images added with the pushed flag, `pulled_screenshots` for everything else — and cards.screenshot_tier says which tier an image rides under it. Appending parts never perturbs an earlier turn's bytes, so implicit prefix caching is unaffected by anything a later turn adds; cached-token counts arrive in the usage record and the discount is dollars, never context.
 """
 
 import hashlib
 import logging
 import sqlite3
 import time
-import typing
 from pathlib import Path
 from typing import Any
 
 from locus.evidence.refusal import Refused
 from locus.evidence.speak import carried, say
 
-from .cards import max_output_tokens, model_id, pricing, thinking_levels
+from .cards import GeminiCard, media_resolutions, screenshot_tier, tier_table
 from .protocol import Conversation, DryRun, Response, UnusableReply, json_schema_of
 
 GEMINI_FILE_TTL_S = 48 * 3600
@@ -39,22 +38,6 @@ RETRY = {"initial_delay": 10, "jitter": 30, "attempts": 10}
 # The API version every call goes to, stated because the SDK's own default moves between its
 # releases.
 API_VERSION = "v1beta"
-
-
-def _literal_values(union) -> tuple[str, ...]:
-    """The string literals of an SDK open-union type (Union[Literal[...], UnrecognizedStr]) — read from the installed SDK rather than hand-typed, so a value the API adds or drops is never silently wrong."""
-    for arg in typing.get_args(union):
-        values = typing.get_args(arg)
-        if values and all(isinstance(v, str) for v in values):
-            return values
-    raise TypeError(f"no string literals found in {union!r}")
-
-
-def media_resolutions() -> tuple[str, ...]:
-    """The settable per-image resolution tiers, derived from the installed SDK."""
-    from google.genai.interactions import MediaResolution
-
-    return _literal_values(MediaResolution)
 
 
 # Per-image token cost by resolution tier — the image column the media-resolution
@@ -291,11 +274,10 @@ class UploadCache:
 class GeminiConversation(Conversation):
     def __init__(
         self,
-        model: str,
         system_prompt: str,
         *,
+        card: GeminiCard,
         record_dir: str | Path,
-        thinking_level: str | None = None,
         media_resolution: dict | None = None,
         cache_path: str | Path | None = None,
         timeout_ms: int = 600_000,
@@ -303,36 +285,30 @@ class GeminiConversation(Conversation):
     ):
         from google.genai import types
 
-        from .cards import MEDIA_RESOLUTION_KINDS
-
-        for kind, tier in (media_resolution or {}).items():
-            if kind not in MEDIA_RESOLUTION_KINDS:
-                raise ValueError(
-                    f"unknown media_resolution key {kind!r} — the kinds are {list(MEDIA_RESOLUTION_KINDS)}"
-                )
-            if tier not in media_resolutions():
-                raise ValueError(
-                    f"media_resolution {kind} tier must be one of {media_resolutions()}"
-                )
+        # A tier table passed in is the oracle's, the tiers an analysis's record states, not the card's.
+        tiers = (
+            card.media_resolution
+            if media_resolution is None
+            else tier_table(media_resolution)
+        )
         super().__init__(record_dir, system_prompt)
 
-        self.model = model
+        # Card facts are copied once, here, so a roster edit mid-run changes nothing under the
+        # conversation.
+        self.model = card.name
         # The card's declared `model` is what every wire call addresses; the card name (self.model)
-        # stays the deployment-facing identity — card lookups, the ledger, the records.
-        self.model_id = model_id(model)
-        # Every generation call on this backend bills the operator, so the card's declared
-        # per-token prices are required here, before anything is spent: they are what the
-        # protocol layer's spend wall and ledger compute dollars with (_billing).
-        self.prices = pricing(model)
-        self.thinking_levels = thinking_levels(model)
-        if thinking_level is not None and thinking_level not in self.thinking_levels:
-            raise ValueError(
-                f"thinking_level {thinking_level!r} is not one the model accepts: {self.thinking_levels}"
-            )
-        self.thinking_level = thinking_level
-        self._reply_thinking_level = thinking_level
-        self.media_resolution = media_resolution or {}
-        self.max_output_tokens = max_output_tokens(model)
+        # stays the deployment-facing identity — the ledger, the records.
+        self.model_id = card.model
+        # Every generation call on this backend bills the operator, so every Gemini card declares
+        # per-token prices: they are what the protocol layer's spend wall and ledger compute dollars
+        # with (_billing).
+        self.prices = card.pricing
+        self.thinking_levels = card.thinking_levels
+        self.thinking_level = card.thinking_level
+        self._reply_thinking_level = card.thinking_level
+        self.media_resolution = tiers
+        self.max_output_tokens = card.max_output_tokens
+        self.context_tokens = card.context_tokens
         self.dry_run = dry_run
         _narrate_retries()
         self.client = _client(
@@ -361,7 +337,7 @@ class GeminiConversation(Conversation):
         self._pending_user_content().append({"type": "text", "text": text})
 
     def _add_user_image(self, image_path: str, pushed: bool) -> str:
-        """The image rides at its kind's per-part tier — activity_screenshots for a pushed image, pulled_screenshots for everything else; a kind the card's table leaves out rides the API default. Cost is the tier's flat token count whatever the pixels."""
+        """The image rides at its kind's per-part tier under the conversation's tier table (cards.screenshot_tier). Cost is the tier's flat token count whatever the pixels."""
         uri, mime_type, _ = self._upload(image_path)
         item = {"type": "image", "uri": uri, "mime_type": mime_type}
         tier = self._image_tier(pushed)
@@ -371,14 +347,10 @@ class GeminiConversation(Conversation):
         return uri
 
     def _image_tier(self, pushed: bool) -> str | None:
-        if pushed:
-            return self.media_resolution.get(
-                "activity_screenshots", self.media_resolution.get("pulled_screenshots")
-            )
-        return self.media_resolution.get("pulled_screenshots")
+        return screenshot_tier(self.media_resolution, pushed=pushed)
 
     def image_tokens(self, image_path: str) -> int:
-        return image_tier_tokens(self.media_resolution.get("pulled_screenshots"))
+        return image_tier_tokens(screenshot_tier(self.media_resolution, pushed=False))
 
     def screenshot_size(self, width: int, height: int, *, pushed: bool) -> tuple:
         """The viewport's own pixels, for both kinds. Gemini resizes every image to its tier, and the pixel size of a tier is not published (https://ai.google.dev/gemini-api/docs/media-resolution), so there is no other size to draw at."""
@@ -386,10 +358,8 @@ class GeminiConversation(Conversation):
 
     def context_remaining(self, appending=()) -> int:
         """What the conversation can still grow into: the model's context, minus the next reply's output ceiling (max_output_tokens, counted as spent so a turn that fills the rest still leaves its answer room), minus the last response's usage total (the wire's own count of everything the conversation held through that reply, persisted in its meta.json), minus the priced delta of parts appended since it and of `appending` (tool-result text at countTokens' free arithmetic, served screenshots at the pulled_screenshots tier's flat price)."""
-        from .cards import context_tokens
-
         return (
-            context_tokens(self.model)
+            self.context_tokens
             - self.max_output_tokens
             - self._wire_anchored_used(appending)
         )
