@@ -20,9 +20,9 @@
 // are separate payloads on separate mounts. Every mount has a name — the composer's
 // (opts.name; an analysis page passes its slice labels) or m1, m2, … in mount order.
 //
-// Every mount plays on the recording's own absolute epoch-ms clock — the clock citations
-// use. A moment shows every event stamped at or before it, and a mount shows a moment
-// only when its recording holds one: a moment outside the set, in a gap between two of
+// Every mount plays on the recording's own absolute epoch-ms clock. A moment shows every
+// event stamped at or before it, and a mount shows a moment only when its recording holds
+// one: a moment outside the set, in a gap between two of
 // its slices, or in a slice's lead — after the slice opened but before its page was
 // first captured — is refused with an error naming the mount and what it can show.
 // Seeking several mounts is one request: every mount is checked first, and one refusal

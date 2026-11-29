@@ -1,8 +1,8 @@
 """Thin locus layer over the upstream mlx-vlm server.
 
-Upstream (mlx_vlm.server) owns generation: continuous batching, structured output, thinking budget, APC prefix caching, speculative decode.
+Upstream (mlx_vlm.server) owns generation: continuous batching, structured output, thinking budget.
 This module boots it behind the operational guarantees a resident model demands — memory limits from the sysctl (main), one model and the routes its clients use and nothing else (ServedOnlyMiddleware), admission (AdmissionMiddleware: one request resident at a time, first come first served but for a held conversation's reserved next turn; the line waits and nothing is refused; the slot frees only once upstream's GPU loop has dropped the request, install_gpu_tracking), a leased conversation's cache held between its turns (held_turns.py), the liveness guard (serve_guarded), a startup that ends only once the model has loaded (LoadedAtStartupMiddleware), memory telemetry (TelemetryMiddleware), the rendered-prompt record (install_prompt_recording), a lock over upstream's caller-thread preprocessing (install_preprocess_serializer), the embed step timed, its pixel arrays released and upstream's whole-set feature cache kept out of it (install_embed_step), the presence penalty over the generated tokens (presence_penalty.py), every turn of a conversation reaching the chat template as it was sent, never compacted (chat_turns.py), a near-miss tool call read and an unreadable one left as the turn's text (tool_calls.py), and the served family's own patches (Qwen's per-image vision encode and fused attention; Gemma 4's in gemma4.py and shared_kv_attention.py). Every upstream-keyed patch verifies the source it stands in for at boot and refuses to serve on drift (patching.py).
-README.md says what each is for.
+What each is for is said beside its code.
 
 Known upstream gaps, version-keyed — re-validate on every mlx-vlm upgrade:
 - min_p is accepted per-request but never reaches the batched sampler; the cards therefore do not claim it.
@@ -62,7 +62,10 @@ SERVER_ENV = {
     # The longest a prefill may run is also the longest a held conversation's reservation lasts
     # (held_turns.Held.seconds).
     "MLX_VLM_TOKEN_QUEUE_TIMEOUT": "3600",
-    # Upstream's prompt cache stays off; analysis/README.md § Throughput, caching, concurrency says why.
+    # Upstream's prompt cache stays off: it serves neither model's turns (held_turns.py says why),
+    # and for a cache with sliding-window or recurrent layers, as both models' have, its
+    # whole-prompt copies come to roughly three of the prompt's KV where an uncached server
+    # holds one.
     "APC_ENABLED": "0",
     # Upstream's default prefill chunk, stated so it holds; a Gemma 4 boot raises it where the
     # model's query heads need a longer chunk to keep its scores out of memory (gemma4.prefill_step).
@@ -548,7 +551,7 @@ class Admission:
 class AdmissionMiddleware:
     """Admission to the generating routes: one request resident at a time, first come first served but for a held conversation's reserved next turn (Admission), the line as long as it is.
 
-    A request carrying a lease (held_turns.LEASE_HEADER) is a turn of a conversation the server may hold between turns; the turn is set for the handler and the GPU thread to fill, and `POST /locus/release` with `{"lease": ...}` ends the lease. A request holds the slot from admission until its response is done, whatever ended it, and upstream's GPU loop has dropped it (Admission.gpu_drained) — a caller that disconnects ends its response while the loop is still prefilling or decoding for it. One resident request is the whole memory policy: the machine holds the weights, one cache, and one prefill's working set, never a batch, and whether that fits under the dial is not projectable from the request — memory is a function of upstream's forward pass over the request's exact shape, not of its token count — so nothing is refused for memory; a request that does not fit dies in Metal, and the cut is made after the fact (analysis/README.md). It is also the whole throughput policy on this backend: a prefill saturates the GPU and starves every decode sharing it, and a batched decode over rows padded to the longest reads more cache per step than it saves in weights, so a second resident request costs more than it returns. The line behind the slot is as long as it is — a waiting caller holds its own request body in this process's heap and nothing else (the body is read off the socket while it waits, which is how its disconnect is seen, and a caller that disconnects leaves the line) — and /health says how long."""
+    A request carrying a lease (held_turns.LEASE_HEADER) is a turn of a conversation the server may hold between turns; the turn is set for the handler and the GPU thread to fill, and `POST /locus/release` with `{"lease": ...}` ends the lease. A request holds the slot from admission until its response is done, whatever ended it, and upstream's GPU loop has dropped it (Admission.gpu_drained) — a caller that disconnects ends its response while the loop is still prefilling or decoding for it. One resident request is the whole memory policy: the machine holds the weights, one cache, and one prefill's working set, never a batch, and whether that fits under the dial is not projectable from the request — memory is a function of upstream's forward pass over the request's exact shape, not of its token count: text and image tokens cost differently, the encoder's transient tracks pixels, and the allocator rounds on top, so a peak is fixed for a given shape and this pin but not linear in any count, not in any config, and not recoverable from other requests' peaks — so nothing is refused for memory; a request that does not fit dies in Metal, and the cut is made after the fact. It is also the whole throughput policy on this backend: a prefill saturates the GPU and starves every decode sharing it, and a batched decode over rows padded to the longest reads more cache per step than it saves in weights, so a second resident request costs more than it returns. The line behind the slot is as long as it is — a waiting caller holds its own request body in this process's heap and nothing else (the body is read off the socket while it waits, which is how its disconnect is seen, and a caller that disconnects leaves the line) — and /health says how long."""
 
     def __init__(self, asgi_app, admission):
         self.asgi_app = asgi_app
@@ -1128,6 +1131,7 @@ def _boot() -> None:
     cap = _wired_cap_bytes()
     import mlx.core as mx
 
+    # mlx names this sysctl as the system limit its wired limit must stay under.
     mx.set_wired_limit(cap)
     mx.set_memory_limit(cap)
 

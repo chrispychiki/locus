@@ -1,6 +1,6 @@
 """The only place a model name becomes a client.
 
-Every client has the same property: the model's context is the actual limit. Which client speaks to a card is its `conversation` declaration, which picks the card's type (cards.py); the client is built from that type here. A new client is a Conversation subclass (protocol.py), a card type in cards.Card, and its case here and in every other reader that matches on a card's type. The analysis README says why the field is this narrow.
+An analysis call carries dozens of rendered screenshots, so every client is vision-capable, on a transport where the model's context is the actual limit: nothing between the caller and the model may bound how much visual evidence fits in a call, and nothing may drop images from a request that otherwise succeeds. Which client speaks to a card is its `conversation` declaration, which picks the card's type (cards.py); the client is built from that type here. A new client is a Conversation subclass (protocol.py), a card type in cards.Card, and its case here and in every other reader that matches on a card's type.
 """
 
 from typing import assert_never
