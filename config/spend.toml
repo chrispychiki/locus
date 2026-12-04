@@ -1,10 +1,11 @@
 # The operator's spend walls over paid analysis.
 # Every billed model call checks these caps against the ledger (spend.jsonl beside events.db) before it goes to the wire; a reached cap refuses loud until its period turns or this declaration changes. Read fresh at every call — an edit takes effect immediately.
 #
-# Caps are USD over UTC calendar periods; declare any combination of:
+# Caps are USD over UTC periods; declare any combination of:
 #   day_usd   — the UTC calendar day, 00:00 to 00:00
 #   week_usd  — the ISO week, Monday 00:00 UTC to the next Monday
 #   month_usd — the UTC calendar month, the 1st to the next 1st
 # A missing cap is no cap on that period; a cap of 0 refuses every paid call — the kill switch.
+# month_starts = 21 starts the month on the 21st instead, 00:00 UTC to the next 21st; a day past a month's end starts it on that month's last day.
 
 week_usd = 50.0

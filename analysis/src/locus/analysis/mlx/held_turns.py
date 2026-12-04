@@ -37,7 +37,7 @@ EXPECTED_SHA256 = {
     "BatchGenerator.remove": "9284dcd0516728466ce1902e7d56f8ffaf9e7c66e05a9a08d12a90e3716bbf4f",
     "BatchGenerator._extend_generation_batch": "a9b6a69780aa3d49bd723bfcf90a380aa4756d1cc60376048e6c6155fb5c1d95",
     "_merge_prefill_prompt_kwargs": "f3630e4a8fcd3c90f883d7fae5a791cb5fd8bc7e2fe7e4c021e7ee431d65a8f7",
-    "ResponseGenerator.generate": "c276ded9efa044f1dbcb0ff1653fc9428cf4638969e4042a63ba748e6b7e0900",
+    "ResponseGenerator.generate": "4ddec0ba533d65411dce2f625a5aa22a822d1bd9c056459cb5646587b0a72496",
     "ResponseGenerator._start_batch_request": "82232d7075681c260b840f12794e3f2f9aa733e6e8cba98bd81747976afdb270",
     "KVCache.update_and_fetch": "9cf2722ab3a6f71dba0e66bfb4f290b9611c740fa7958e84f61a616056d3df5b",
     "KVCache.trim": "8e020b3f950f96a9c9ec66502e8bb744764de418d527a7c8616cff80433dcb79",
@@ -49,7 +49,7 @@ EXPECTED_SHA256 = {
     "RotatingKVCache.prefix_cache_restore": "7f400f5095d80f40b68876b6cc395db7a3b06f368032bd093d1a183d67d602ff",
     "ArraysCache.prefix_cache_snapshot": "c91041eb2474e9228cf58c523fd31f734803775c4ca26771e4dc6ec2fd493eeb",
     "ArraysCache.prefix_cache_restore": "66269854cd7e03c70c38a0155befe17424677370d50c59b3e2b600b9c6a798a8",
-    "prompt_utils.apply_chat_template": "1f38cd365b9e3251ef0d889b6136d61a9a325aceda9d81f1b944735ede7f2e9e",
+    "prompt_utils.apply_chat_template": "5eee3cf69caf915035df528f75150005fb0ae50e5cbe6c4225c3460a3966f8d8",
 }
 
 OWES = (

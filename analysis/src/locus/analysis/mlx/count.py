@@ -29,16 +29,16 @@ EXPECTED_LOAD_SHA256 = (
     "892d9353eb1acd0129c0b718ce79498635f4490acea46c5d9c3eaf4263873431"
 )
 EXPECTED_LOAD_MODEL_SHA256 = (
-    "d319ad1ea7a2087fcf4ad8722b87c8ac97c0d9762b7dc5129e67bda3d94c88b3"
+    "03b6b3a70a499184527034a27152359dacab4b43ac76800a52eb1e871813a9a9"
 )
 EXPECTED_LOAD_MODEL_RESOURCES_SHA256 = (
-    "c6bbf491e1b3e33366d0b76d3c465d470ca18471416e53301ff2d38e219401e2"
+    "d8ba15d09c4897538b352fb8462c989755886f0bb6c7ecc5261494e6138408ab"
 )
 EXPECTED_GET_MODEL_PATH_SHA256 = (
     "d9f63cd47b42cb81a2878b99d906b26c7399ab79fb0a82816b2d08e5b44647f9"
 )
 EXPECTED_PREPARE_INPUTS_SHA256 = (
-    "82ac8cda529ea156f0bf595c7e815df8385d81b08daf8e16dba81817964f872b"
+    "57bf93881e26c67152f5834141443491866d1f58c0456a117fdb8bd8df87032f"
 )
 EXPECTED_GEN_ARGS_SHA256 = (
     "83194fd3d231d2f1682b18ba2107e8a91529b32c8d141d7c2b4bbb6605964dc3"
@@ -63,7 +63,7 @@ COUNT_ENV = {
     "MLX_VLM_THINKING_END_TOKEN": "get_server_thinking_end_token",
     "EXPERT_CACHE_GB": "get_expert_cache_gb",
     "MAX_KV_SIZE": "get_configured_context_limit",
-    "MLX_TRUST_REMOTE_CODE": "load_model_resources",
+    "MLX_TRUST_REMOTE_CODE": "get_trust_remote_code",
 }
 EXPECTED_ENV_READER_SHA256 = {
     "get_server_min_pixels": "c28b0479fc1a61b031c6162563e9134adceee7ea370cd477ca69ba8fd8e47b30",
@@ -74,9 +74,10 @@ EXPECTED_ENV_READER_SHA256 = {
     "get_server_thinking_end_token": "c0cda98a9cc96003477ab2331f56a8f4ab8fcf1f70d2e9575fcf6d68899745c2",
     "get_expert_cache_gb": "c59a23d84daef3de94821f2889a29dc921d23d636667948710a8d5e3277562ab",
     "get_configured_context_limit": "e57421c0797ca38297d2687426afd8c0b19f9fc60ca912d058fe02b0b3951cf3",
+    "get_trust_remote_code": "b9148f9102cd4a18cb7b3c6e4c298b99d14a6ac87e1137130d225ad9082516bf",
 }
 EXPECTED_RUNTIME_FROM_ENV_SHA256 = (
-    "0fc298c17e9000877f49886dafb69b2181e44b0918d0463fe3c560bf129e5db7"
+    "0430ce203574f3ac8b3ddd1fee315a6f4991752d280b0afeef837671c0f87421"
 )
 
 # The processor module the per-image shortcut and the sizing have been judged on for each card
@@ -87,7 +88,7 @@ EXPECTED_RUNTIME_FROM_ENV_SHA256 = (
 JUDGED_PROCESSORS = {
     "qwen3": (
         "mlx_vlm.models.qwen3_vl.processing_qwen3_vl",
-        "bbd3c89872bef5741865ba8397aad184466cdf5a36d84c0b0a48cc5bb5f5fb5d",
+        "733f967daeb6da6d2ea0b9612301b6c3118759d1622ef93451783890561b5a6f",
     ),
     "gemma4": (
         "mlx_vlm.models.gemma4.processing_gemma4",
@@ -274,6 +275,7 @@ def _resources(model: str):
     from mlx_vlm.server.generation import (
         get_configured_context_limit,
         get_expert_cache_gb,
+        get_trust_remote_code,
     )
     from mlx_vlm.utils import (
         apply_generation_config_defaults,
@@ -298,14 +300,17 @@ def _resources(model: str):
 
         install_processor_contract()
     kwargs = {
-        "trust_remote_code": os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower()
-        == "true",
+        "trust_remote_code": get_trust_remote_code(),
         "expert_cache_gb": get_expert_cache_gb(),
         "max_kv_size": get_configured_context_limit(),
     }
     path = _local_files(model)
     config = load_config(path, **kwargs)
-    model_class, _ = get_model_and_args(config=config, model_path=path)
+    model_class, _ = get_model_and_args(
+        config=config,
+        model_path=path,
+        trust_remote_code=kwargs["trust_remote_code"],
+    )
     config.setdefault("text_config", config.pop("llm_config", {}))
     config.setdefault("vision_config", {})
     config.setdefault("audio_config", {})
@@ -536,9 +541,10 @@ def _processed_size(model: str, width: int, height: int) -> tuple[int, int]:
                 height, width, images.patch_size, images.pooling_kernel_size
             )
             return sized_width, sized_height
-        sized_height, sized_width = processor.image_processor._resolved_size(
+        sized_height, sized_width = images._resolved_size(
             height,
             width,
+            factor=images.patch_size * images.merge_size,
             min_pixels=options.get("min_pixels"),
             max_pixels=options.get("max_pixels"),
         )

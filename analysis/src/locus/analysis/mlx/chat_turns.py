@@ -27,7 +27,7 @@ RENDER_SETS = ("messages",)
 EXPECTED_SHA256 = {
     "server/openai.py chat_completions_endpoint": "408470fe9d3bb8a5df013941a9eaa673d70051c5bd35c2f2983ec66235367c8f",
     "server/request_normalization.py _chat_message_to_prompt": "f43965254200dda17f3f6d34079efe846ebee3c836d76ac7d1e4d639862cf207",
-    "prompt_utils.py apply_chat_template": "1f38cd365b9e3251ef0d889b6136d61a9a325aceda9d81f1b944735ede7f2e9e",
+    "prompt_utils.py apply_chat_template": "5eee3cf69caf915035df528f75150005fb0ae50e5cbe6c4225c3460a3966f8d8",
     "prompt_utils.py get_chat_template": "2e174410d61dafef21785828bdb723131ccbc0f951c316bd9398a903b856b705",
     "prompt_utils.py normalize_image_content": "b92c704d42e5953c346a2d40b96a50fdde6c8056ea455ff4887ef19d6effc8cf",
     "prompt_utils.py _normalize_tool_message": "cc377cf6dfedc6186daab2f849a0edbe276002aee8917dd819e02bf04d1f6775",

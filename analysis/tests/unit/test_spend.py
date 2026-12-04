@@ -47,7 +47,7 @@ def _ms(*args):
     return int(datetime(*args, tzinfo=UTC).timestamp() * 1000)
 
 
-# ── period semantics: UTC calendar-aligned, stated precisely ───────────────
+# ── period semantics: UTC, stated precisely ────────────────────────────────
 
 
 def test_periods_are_utc_calendar_aligned():
@@ -70,6 +70,35 @@ def test_periods_cross_year_boundaries():
         _ms(2026, 12, 1),
         _ms(2027, 1, 1),
     )
+
+
+def test_the_month_starts_on_the_declared_day():
+    assert period_bounds("month", _ms(2026, 12, 4), 21) == (
+        _ms(2026, 11, 21),
+        _ms(2026, 12, 21),
+    ), "before the day, the month began in the prior month"
+    assert period_bounds("month", _ms(2026, 12, 21), 21) == (
+        _ms(2026, 12, 21),
+        _ms(2027, 1, 21),
+    ), "on the day, it begins at 00:00 UTC, across the year"
+    assert period_bounds("month", _ms(2026, 12, 20, 23, 59, 59), 21)[1] == _ms(
+        2026, 12, 21
+    )
+
+
+def test_a_start_day_past_a_month_s_end_is_that_month_s_last_day():
+    assert period_bounds("month", _ms(2026, 2, 15), 31) == (
+        _ms(2026, 1, 31),
+        _ms(2026, 2, 28),
+    )
+    assert period_bounds("month", _ms(2026, 3, 1), 31) == (
+        _ms(2026, 2, 28),
+        _ms(2026, 3, 31),
+    )
+    assert period_bounds("month", _ms(2028, 2, 29), 30) == (
+        _ms(2028, 2, 29),
+        _ms(2028, 3, 30),
+    ), "a leap February's last day"
 
 
 def test_a_millisecond_before_the_period_is_outside_it():
@@ -121,6 +150,34 @@ def test_a_non_dollar_cap_refuses(spend_isolation):
     (spend_isolation / "config" / "spend.toml").write_text("week_usd = true\n")
     with pytest.raises(ValueError, match="finite number of dollars"):
         check_walls()
+
+
+@pytest.mark.parametrize("day", ["0", "32", "21.0", "true", '"21"'])
+def test_a_month_start_that_is_not_a_day_refuses(spend_isolation, day):
+    (spend_isolation / "config" / "spend.toml").write_text(
+        f"month_usd = 10\nmonth_starts = {day}\n"
+    )
+    with pytest.raises(ValueError, match="from 1 to 31"):
+        check_walls()
+
+
+def test_the_month_cap_counts_spend_from_the_declared_day(spend_isolation):
+    (spend_isolation / "config" / "spend.toml").write_text(
+        "month_usd = 10\nmonth_starts = 21\n"
+    )
+    _seed(spend_isolation, _ms(2026, 11, 20, 12), 50.0)
+    _seed(spend_isolation, _ms(2026, 11, 21, 12), 9.0)
+    check_walls(_ms(2026, 12, 4))
+    _seed(spend_isolation, _ms(2026, 12, 3), 1.0)
+    with pytest.raises(SpendWall, match="2026-11-21"):
+        check_walls(_ms(2026, 12, 4))
+    check_walls(_ms(2026, 12, 21))
+    assert spend_report(_ms(2026, 12, 4))["periods"]["month"]["spent_usd"] == 10.0
+
+
+def test_a_month_start_alone_is_still_unwalled(spend_isolation):
+    (spend_isolation / "config" / "spend.toml").write_text("month_starts = 21\n")
+    assert "unwalled" in spend_report(_ms(2026, 12, 4))["note"]
 
 
 # ── the arithmetic: usage × declared prices, mechanical ─────────────────────

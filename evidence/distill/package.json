@@ -8,9 +8,9 @@
 		"test": "bun run --cwd ../.. test"
 	},
 	"dependencies": {
-		"@rrweb/types": "2.2.1",
+		"@rrweb/types": "2.3.1",
 		"aria-query": "5.3.2",
-		"postcss": "8.5.32",
-		"rrweb": "2.2.1"
+		"postcss": "8.5.34",
+		"rrweb": "2.3.1"
 	}
 }

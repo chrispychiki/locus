@@ -55,12 +55,12 @@ class TestBitEquality:
         got = sk.shared_kv_attention(q, k[:, :, :-1], v[:, :, :-1], SCALE, GPU)
         assert sk.differing_bits(got, stock(q, k, v)) > got.size // 2
 
-    @pytest.mark.parametrize("blocks", ["32", "100", "2048"])
-    def test_follows_mlx_s_block_override(self, monkeypatch, blocks):
-        monkeypatch.setenv("MLX_SDPA_BLOCKS", blocks)
+    @pytest.mark.parametrize("blocks", [32, 100, 2048])
+    def test_follows_mlx_s_block_override(self, blocks):
         q, k, v = qkv(27001)
-        got = sk.shared_kv_attention(q, k, v, SCALE, GPU)
-        assert sk.differing_bits(got, stock(q, k, v)) == 0
+        with mx.config.scoped_update(MLX_SDPA_BLOCKS=blocks):
+            got = sk.shared_kv_attention(q, k, v, SCALE, GPU)
+            assert sk.differing_bits(got, stock(q, k, v)) == 0
 
     def test_reads_views_through_their_strides(self):
         q, k, v = qkv(2 * 8193)
@@ -110,9 +110,9 @@ class TestCheckKeyCounts:
         }
         assert wide and all(left_over[blocks] == {0, 1, 2, 3} for blocks in wide)
 
-    def test_follows_the_block_override(self, monkeypatch):
-        monkeypatch.setenv("MLX_SDPA_BLOCKS", "96")
-        counts = sk.check_key_counts("s", 8, 50000)
+    def test_follows_the_block_override(self):
+        with mx.config.scoped_update(MLX_SDPA_BLOCKS=96):
+            counts = sk.check_key_counts("s", 8, 50000)
         assert counts[0] == 1024 and counts[-1] == 50000 and len(counts) == 4
 
     def test_a_context_below_the_fewest_keys_taken_has_nothing_to_run(self):

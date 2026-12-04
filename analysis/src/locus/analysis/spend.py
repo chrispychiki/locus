@@ -3,7 +3,7 @@
 Money moves in exactly one place — a billed generation call at the conversation layer (model/protocol.py) — so that layer is where both halves of governance live, inherited by every paid path by construction: before each billed call the declared caps are checked and a hit cap refuses loud (SpendWall), and after each billed call the spend lands on the ledger, non-optionally, computed from the call's persisted usage and the model card's declared per-token prices. The card decides what is billed, the same way its `conversation` declaration decides the client: a card that declares a pricing block has every call governed at those rates, and a card without one — the shipped local cards, plus everything that never generates (countTokens, Files API traffic) — is free, and nothing here ever runs for it.
 
 **The declaration** is `config/spend.toml` under the deployment root — shipped with the repo, so a fresh clone is walled by its own declaration from the first minute; operator-edited in place (never a dashboard), read fresh at every check so an edit takes effect on the next paid call.
-Its keys are the dollar caps PERIOD_KEYS names, each over the UTC calendar period `period_bounds` defines; the shipped file's own comment carries the operator-facing explanation.
+Its keys are the dollar caps PERIOD_KEYS names, each over the UTC period `period_bounds` defines, and MONTH_STARTS, the day the month period starts on; the shipped file's own comment carries the operator-facing explanation.
 The file is the only truth: what it declares is the walls, and nothing else has an opinion.
 Each key is optional; a missing key — or a missing file — is no cap on that period, because the safety story is the shipped default, not machinery guarding absence: an operator who wants no walls deletes the caps.
 An unknown key refuses loud rather than silently not limiting: a typo'd cap is exactly the runaway this module exists to prevent. A cap of 0 refuses every paid call — the kill switch.
@@ -16,6 +16,7 @@ An unknown key refuses loud rather than silently not limiting: a typo'd cap is e
 The card is a price cache, and enforcement reads only it — but it is verified best-effort against LiteLLM's public price registry wherever a price is stated (the price report, the first paid call of a process, `locus doctor`): the fetch is memoized per UTC day per deployment, a mismatch is named loud with both numbers, and an absent key or unreachable registry reports honestly as unverified, never as wrong.
 """
 
+import calendar
 import json
 import math
 import os
@@ -33,6 +34,8 @@ LEDGER_FILE = "spend.jsonl"
 
 # key in spend.toml → the period it caps; the order here is the order walls report in.
 PERIOD_KEYS = {"day_usd": "day", "week_usd": "week", "month_usd": "month"}
+# The day of the month the month period starts on, 1 when undeclared.
+MONTH_STARTS = "month_starts"
 
 REGISTRY_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 REGISTRY_TIMEOUT_S = 10
@@ -78,14 +81,26 @@ def load_declaration(root: Path | None = None) -> dict:
     if not path.exists():
         return {}
     declared = tomllib.loads(path.read_text())
-    unknown = sorted(set(declared) - set(PERIOD_KEYS))
+    unknown = sorted(set(declared) - set(PERIOD_KEYS) - {MONTH_STARTS})
     if unknown:
         raise ValueError(
             f"{path} declares unknown key(s) {unknown} — the spend walls are "
-            f"{sorted(PERIOD_KEYS)} (USD caps over UTC calendar periods); an "
-            f"unrecognized key would silently cap nothing"
+            f"{sorted(PERIOD_KEYS)} (USD caps over UTC periods), with "
+            f"{MONTH_STARTS} beside them; an unrecognized key would silently "
+            f"cap nothing"
         )
     for key, value in declared.items():
+        if key == MONTH_STARTS:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 1 <= value <= 31
+            ):
+                raise ValueError(
+                    f"{path} declares {key} = {value!r} — the day of the month "
+                    f"the month period starts on, a whole number from 1 to 31"
+                )
+            continue
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
@@ -99,8 +114,8 @@ def load_declaration(root: Path | None = None) -> dict:
     return declared
 
 
-def period_bounds(period: str, now_ms: int) -> tuple[int, int]:
-    """[start, end) of the UTC calendar period containing now_ms, in epoch ms. day: the UTC calendar day. week: the ISO week — Monday 00:00 UTC to the next Monday. month: the UTC calendar month — the 1st to the next 1st."""
+def period_bounds(period: str, now_ms: int, month_starts: int = 1) -> tuple[int, int]:
+    """[start, end) of the UTC period containing now_ms, in epoch ms. day: the UTC calendar day. week: the ISO week — Monday 00:00 UTC to the next Monday. month: from day `month_starts` 00:00 UTC to the same day of the next month, or a month's last day when it has fewer days."""
     now = datetime.fromtimestamp(now_ms / 1000, tz=UTC)
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     if period == "day":
@@ -109,13 +124,29 @@ def period_bounds(period: str, now_ms: int) -> tuple[int, int]:
         start = midnight - timedelta(days=now.weekday())
         end = start + timedelta(days=7)
     elif period == "month":
-        start = midnight.replace(day=1)
-        end = (start + timedelta(days=32)).replace(day=1)
+        start = _month_start(midnight.year, midnight.month, month_starts)
+        if start > now:
+            start = _month_start(
+                *_shift_month(midnight.year, midnight.month, -1), month_starts
+            )
+        end = _month_start(*_shift_month(start.year, start.month, 1), month_starts)
     else:
         raise ValueError(
             f"unknown period {period!r} — one of {sorted(set(PERIOD_KEYS.values()))}"
         )
     return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+
+def _shift_month(year: int, month: int, by: int) -> tuple[int, int]:
+    index = year * 12 + month - 1 + by
+    return index // 12, index % 12 + 1
+
+
+def _month_start(year: int, month: int, day: int) -> datetime:
+    """Day `day` of the month at 00:00 UTC, or its last day when it has fewer."""
+    return datetime(
+        year, month, min(day, calendar.monthrange(year, month)[1]), tzinfo=UTC
+    )
 
 
 def read_ledger(root: Path | None = None) -> list[dict]:
@@ -251,7 +282,7 @@ def check_walls(now_ms: int | None = None) -> None:
         cap = declaration.get(key)
         if cap is None:
             continue
-        start, end = period_bounds(period, now)
+        start, end = period_bounds(period, now, declaration.get(MONTH_STARTS, 1))
         # Rounded exactly as spend_report states it, so a cap set to the
         # reported figure is reached by the wall's own arithmetic — a raw float
         # sum can sit one ulp under the rounded number the operator copied.
@@ -274,14 +305,14 @@ def _iso(ms: int) -> str:
 
 
 def spend_report(now_ms: int | None = None) -> dict:
-    """Recorded spend against the declaration, per period — the agent's cheap read for budgeting an investigation inside the operator's walls. Reports every period whether or not it is capped; when nothing is declared, says so and names the keys, so the surface that reports spend also teaches the wall."""
+    """Recorded spend against the declaration, per period — the agent's cheap read for budgeting an investigation inside the operator's walls. Reports every period whether or not it is capped; when no cap is declared, says so and names the keys, so the surface that reports spend also teaches the wall."""
     root = _root()
     declaration = load_declaration(root)
     entries = read_ledger(root)
     now = _now_ms() if now_ms is None else now_ms
     periods = {}
     for key, period in PERIOD_KEYS.items():
-        start, end = period_bounds(period, now)
+        start, end = period_bounds(period, now, declaration.get(MONTH_STARTS, 1))
         spent = round(sum(e["usd"] for e in entries if start <= e["ts"] < end), 8)
         cap = declaration.get(key)
         periods[period] = {
@@ -299,13 +330,13 @@ def spend_report(now_ms: int | None = None) -> dict:
         ),
         "periods": periods,
     }
-    if not declaration:
+    if not any(key in declaration for key in PERIOD_KEYS):
         report["note"] = (
             f"no spend caps declared — paid analysis is unwalled. Declare "
-            f"any of {sorted(PERIOD_KEYS)} (USD over UTC calendar periods: "
-            f"day = the UTC date, week = Monday 00:00 UTC onward, month = "
-            f"the calendar month) in {_declaration_path(root)} and every paid "
-            f"call enforces them"
+            f"any of {sorted(PERIOD_KEYS)} (USD over UTC periods: day = the "
+            f"UTC date, week = Monday 00:00 UTC onward, month = from the 1st, "
+            f"or the day {MONTH_STARTS} declares) in {_declaration_path(root)} "
+            f"and every paid call enforces them"
         )
     return report
 

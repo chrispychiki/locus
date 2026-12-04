@@ -2,7 +2,7 @@
 
 Gemma 4's full-attention layers have a head size of 512 and, in every size but E4B (which has four), eight query heads to each KV head. A decode step reads such a layer through mlx's two-pass single-query kernel, whose first pass gives every query head its own group of GPU threads, and each group loads the keys and values it reads from device memory itself: the eight groups of one KV head load the same bytes eight times. At this shape those loads are the cost of the layer's step, and they grow with the keys, while the rest of a decode step does not grow with the context (the weights it reads are fixed, and the sliding layers read a window): the longer the context, the more of each token's time the full-attention layers take.
 
-The kernels here are mlx's own two (mlx/backend/metal/kernels/sdpa_vector.h, `sdpa_vector_2pass_1` and `sdpa_vector_2pass_2`, at mlx 0.32.4) with one change to the first: the threads of one KV head's groups load each step's four key rows and four value rows into threadgroup memory once, and every query head's group reads them from there. Everything that decides the result is mlx's: which keys each block walks and in what order, the block count mlx picks for the GPU's class and the key count, the float32 score summed across a group's 32 threads, the running softmax through `fast::exp`, the block's partial output rounded to the model's dtype, and the second pass that combines the blocks. The output is therefore mlx's bit for bit, from an eighth of the loads.
+The kernels here are mlx's own two (mlx/backend/metal/kernels/sdpa_vector.h, `sdpa_vector_2pass_1` and `sdpa_vector_2pass_2`, at mlx 0.32.5, for a call with no window) with one change to the first: the threads of one KV head's groups load each step's four key rows and four value rows into threadgroup memory once, and every query head's group reads them from there. Everything that decides the result is mlx's: which keys each block walks and in what order, the block count mlx picks for the GPU's class and the key count, the float32 score summed across a group's 32 threads, the running softmax through `fast::exp`, the block's partial output rounded to the model's dtype, and the second pass that combines the blocks. The output is therefore mlx's bit for bit, from an eighth of the loads.
 
 Bit equality rests on three things mlx does not promise: its kernel's source, its block-count rule, and a row of 32 threads being one SIMD group. None can be read from the installed mlx, whose kernels ship compiled. So before each load of a Gemma 4 model the server runs these kernels beside mlx's own call, up to that model's context (`differs_from_mlx`), and serves through them only when every output is the same bits. On a difference, or where the GPU cannot run them, the server serves through mlx's call, which is the behavior being reproduced, and its log says so.
 
@@ -10,8 +10,6 @@ A call is taken only where all of this holds, and every other call goes to upstr
 
 The patch point is gemma4.language's binding of base.scaled_dot_product_attention, the name Gemma 4's attention calls. It is keyed to the helper's exact source and to the attention call that reaches it by that name, so on drift in either the model is refused (patching.py owns that policy).
 """
-
-import os
 
 EXPECTED_HELPER_SHA256 = (
     "9b12ea1ee54be83003091a88dd8657b1448e1a68681dd791e69fbe971cd27cb5"
@@ -229,7 +227,7 @@ def two_pass_min_keys(gpu: str) -> int:
 
 
 def two_pass_blocks(gpu: str, keys: int, simdgroups: int) -> int:
-    """mlx's block count for its two-pass kernel (sdpa_vector_2pass in mlx/backend/metal/scaled_dot_product_attention.cpp): by GPU class, key count, and the SIMD groups in a threadgroup, which for one query token is the query heads to a KV head. MLX_SDPA_BLOCKS overrides it, rounded up to a multiple of 32, as mlx reads it."""
+    """mlx's block count for its two-pass kernel (sdpa_vector_2pass in mlx/backend/metal/scaled_dot_product_attention.cpp): by GPU class, key count, and the SIMD groups in a threadgroup, which for one query token is the query heads to a KV head. Its MLX_SDPA_BLOCKS configuration overrides it, rounded up to a multiple of 32, read where mlx reads it (mlx.core.config)."""
     if gpu == "s":
         blocks = 64
         if keys > 1024 and simdgroups > 4:
@@ -252,7 +250,9 @@ def two_pass_blocks(gpu: str, keys: int, simdgroups: int) -> int:
                 blocks = 1024
     else:
         blocks = 64 if simdgroups >= 4 else 32
-    override = int(os.environ.get("MLX_SDPA_BLOCKS", "0") or 0)
+    import mlx.core as mx
+
+    override = mx.config.get("MLX_SDPA_BLOCKS", 0)
     if override > 0:
         blocks = (override + 31) // 32 * 32
     return blocks

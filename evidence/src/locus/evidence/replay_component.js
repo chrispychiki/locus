@@ -247,8 +247,8 @@
 				rangeEndOffset = endMs == null ? null : endMs - startTs;
 				const bar = target.querySelector(".rr-progress");
 				if (bar && rangeEndOffset != null && rangeEndOffset > s) {
-					band.style.left = (s / totalMs) * 100 + "%";
-					band.style.width = ((rangeEndOffset - s) / totalMs) * 100 + "%";
+					band.style.left = `${(s / totalMs) * 100}%`;
+					band.style.width = `${((rangeEndOffset - s) / totalMs) * 100}%`;
 					bar.appendChild(band);
 				} else {
 					band.remove();

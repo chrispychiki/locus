@@ -23,6 +23,7 @@ from _analysis_support import (
 from _support import (
     contained,  # noqa: F401 — autouse fixture, registered by import
     distilled_db,  # noqa: F401
+    own_deployment,
 )
 
 
@@ -56,6 +57,16 @@ def rendering_record_held(request, tmp_path_factory):
     with open(tmp_path_factory.getbasetemp().parent / "rendering.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX if alone else fcntl.LOCK_SH)
         yield
+
+
+@pytest.fixture(autouse=True)
+def own_deployment_on_the_real_server(tmp_path, monkeypatch):
+    """Everything a test's runs keep goes to a deployment of the test's own at its directory, and its requests go to the real deployment's server, the one the suite runs on."""
+    from locus.analysis.mlx import paths
+
+    real = paths.deployment()
+    own_deployment(tmp_path, monkeypatch)
+    monkeypatch.setattr(paths, "deployment", lambda: real)
 
 
 @pytest.fixture(scope="session", autouse=True)

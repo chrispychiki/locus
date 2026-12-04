@@ -55,7 +55,7 @@ window.LocusSeek = {
 	finishAnimations(doc) {
 		void doc.documentElement.offsetHeight;
 		for (const a of doc.getAnimations()) {
-			const timing = a.effect && a.effect.getTiming();
+			const timing = a.effect?.getTiming();
 			if (timing && timing.iterations !== Infinity) a.finish();
 		}
 	},

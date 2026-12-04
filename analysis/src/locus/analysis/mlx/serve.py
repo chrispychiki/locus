@@ -412,7 +412,7 @@ UNLOAD_S = 30
 EXPECTED_SWAP_SHA256 = {
     "app._unload_model_cache_group": "df44fe51a28b694745e26bf5baaf3734fb7d753c2233a102ecb5fcc4db7eb3b3",
     "app.get_cached_model": "0f017321c472a666ff886cfa12174c9d1ac19d07d04f267829b52fe0d784cef7",
-    "app._get_cached_model": "b11eb4fb7b6a335201da727ff5d62c750772ac905476f95e9568f996692589fc",
+    "app._get_cached_model": "015935858e7716dd82354ca7d4754a1d92cbf6cc99119e033d1b02b05d3d5a8d",
     "ResponseGenerator.stop_and_join": "234d81ace4df4bf1f0ca96753de7f9f4cfb40c181359f4b3ddc5362573228860",
     "ResponseGenerator._run": "346e3ae496a663db5f9d4af37e616e6fa6f9fa5e4b35923cf5c9142060294a6d",
     "structured.build_json_schema_logits_processor": "9cc3977edbd1eb4057d3ad73458ded4766e9464f84d8127f30c8ec3d9c4c479d",
@@ -1042,7 +1042,7 @@ def install_embed_step() -> None:
 EXPECTED_GPU_LIFECYCLE_SHA256 = {
     "QueuedGenerationRequest": "3ce0aecafeecd5a1f46a65b73a4c0863cbf9eabfc463d18ff697d15c0483d7b7",
     "_notify_queues": "6556e1c7ea3bc865a0c5d77a55c4e0f1a315a904c39f3adfb9e1b66afb2cd714",
-    "ResponseGenerator.generate": "c276ded9efa044f1dbcb0ff1653fc9428cf4638969e4042a63ba748e6b7e0900",
+    "ResponseGenerator.generate": "4ddec0ba533d65411dce2f625a5aa22a822d1bd9c056459cb5646587b0a72496",
     "ResponseGenerator._run_impl": "37b8e5c87f0b73b67acb9e62489fb18e7031661b46dc5040d335388418bbdd1c",
     "ResponseGenerator._start_batch_request": "82232d7075681c260b840f12794e3f2f9aa733e6e8cba98bd81747976afdb270",
     "ResponseGenerator._schedule_continuations": "146c359546c0156706f82887f247e2708632ec213c6996244dbc70141ad3710f",
