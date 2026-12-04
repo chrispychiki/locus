@@ -138,7 +138,7 @@ def _cell_budget_under(monkeypatch, max_pixels):
     monkeypatch.setattr(
         serve,
         "serving_env",
-        lambda slug: {**declared(slug), "MLX_VLM_MAX_PIXELS": str(max_pixels)},
+        lambda card: {**declared(card), "MLX_VLM_MAX_PIXELS": str(max_pixels)},
     )
     for name in SIZING_CACHES:
         getattr(count, name).cache_clear()
@@ -265,7 +265,7 @@ def test_the_count_runs_under_the_servers_declared_env(tmp_path, monkeypatch):
     monkeypatch.setattr(
         serve,
         "serving_env",
-        lambda slug: {**declared(slug), "MLX_VLM_MAX_PIXELS": str(256 * 256)},
+        lambda card: {**declared(card), "MLX_VLM_MAX_PIXELS": str(256 * 256)},
     )
     capped = count.prompt_tokens(request)
     assert capped < uncapped, "the serving env's cap shrank the image"
@@ -290,7 +290,7 @@ def test_the_models_files_are_found_without_the_network(monkeypatch):
 
 
 def test_a_count_setting_only_this_shell_holds_is_not_read(tmp_path, monkeypatch):
-    """The server will not boot with a count-affecting variable its serving env leaves out, so the count does not read one either: an inherited pixel cap changes nothing, and is still set after."""
+    """The server clears a count-affecting variable its serving env leaves out, and so does the count: an inherited pixel cap changes nothing, and is still set after."""
     import os
 
     path = tmp_path / "big.png"
@@ -315,9 +315,11 @@ def test_counting_holds_the_serving_environment_one_at_a_time(monkeypatch):
     import time
 
     from locus.analysis.mlx import serve
+    from locus.analysis.model import cards
 
     monkeypatch.setattr(count, "_slug", lambda model: model)
-    monkeypatch.setattr(serve, "serving_env", lambda slug: {"LOCUS_PROBE": slug})
+    monkeypatch.setattr(cards, "local_card", lambda name: name)
+    monkeypatch.setattr(serve, "serving_env", lambda card: {"LOCUS_PROBE": card})
     seen = []
 
     def counting(model: str) -> None:
@@ -334,3 +336,45 @@ def test_counting_holds_the_serving_environment_one_at_a_time(monkeypatch):
     assert [event for event, _, _ in seen] == ["in", "out", "in", "out"]
     assert all(model == env for _, model, env in seen)
     assert "LOCUS_PROBE" not in os.environ
+
+
+def test_a_process_started_during_a_count_is_not_started_under_its_serving_env():
+    """A count puts another card's serving env in this process's environment for the moment, and the server inherits the environment of the process that starts it."""
+    import threading
+
+    counting, checked, seen = threading.Event(), threading.Event(), []
+
+    def count_for_a_moment():
+        with count._serving(qwen_model()):
+            counting.set()
+            checked.wait(0.3)
+
+    before = count.steady_environ()
+    thread = threading.Thread(target=count_for_a_moment)
+    thread.start()
+    counting.wait()
+    seen.append(count.steady_environ())
+    checked.set()
+    thread.join()
+    assert seen == [before]
+
+
+def test_a_serving_env_clears_the_last_ones_settings(monkeypatch):
+    """Gemma 4's thinking markers are no other model's."""
+    import os
+
+    from locus.analysis.mlx.serve import serving_env
+    from locus.analysis.model.cards import local_card
+    from mlx_vlm.server.runtime import runtime
+
+    for key in count.COUNT_ENV:
+        monkeypatch.setenv(key, "")
+    for key in serving_env(local_card("gemma-4-26b-a4b-6bit")):
+        monkeypatch.setenv(key, "")
+    monkeypatch.setattr(runtime, "config", runtime.config)
+    for name in ("gemma-4-26b-a4b-6bit", "qwen3.6-35b-a3b-6bit"):
+        env = serving_env(local_card(name))
+        count.set_serving_env(env)
+        left = {key: os.environ[key] for key in count.COUNT_ENV if key in os.environ}
+        assert left == {key: env[key] for key in count.COUNT_ENV if key in env}
+        assert runtime.config.max_kv_size == int(env["MAX_KV_SIZE"])

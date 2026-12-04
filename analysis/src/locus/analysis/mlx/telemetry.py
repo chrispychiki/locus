@@ -13,7 +13,7 @@ import time
 
 import mlx.core as mx
 
-from .paths import MEMORY_LOG_MAX_BYTES, memory_log
+from . import paths
 
 
 def _read(command: list[str]) -> str:
@@ -53,14 +53,6 @@ def memory_snapshot() -> dict:
     }
 
 
-def _roll_if_full() -> None:
-    """Roll the log at its size cap, one generation back: a resident server samples every second of every request for as long as it lives, and an unrolled log fills the disk."""
-    log = memory_log()
-    if not log.exists() or log.stat().st_size < MEMORY_LOG_MAX_BYTES:
-        return
-    log.replace(log.with_suffix(".jsonl.1"))
-
-
 class MemoryTelemetry:
     def __init__(self, request_id: str):
         self.request_id = request_id
@@ -73,9 +65,8 @@ class MemoryTelemetry:
     def _record(self, kind: str) -> dict:
         snap = memory_snapshot()
         self._max_wired = max(self._max_wired, snap["system_wired_gib"])
-        log = memory_log()
-        log.parent.mkdir(parents=True, exist_ok=True)
-        _roll_if_full()
+        log = paths.memory_log()
+        paths.roll_if_full(log)
         with open(log, "a") as f:
             f.write(
                 json.dumps(

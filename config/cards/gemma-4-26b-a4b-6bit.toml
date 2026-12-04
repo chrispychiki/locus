@@ -1,9 +1,8 @@
 # Field semantics: analysis/src/locus/analysis/model/cards.py.
 conversation = "openai-compatible"
-# The bundled mlx server reads `model`, `context_tokens`, `base_url`, and `thinking_markers` at
-# boot; an edit to them while a server is resident takes effect only at its next boot.
+# An edit takes effect at the next run, for which the bundled mlx server loads the model again when
+# `model`, `family`, `context_tokens` or `thinking_markers` changed.
 model = "mlx-community/gemma-4-26b-a4b-it-6bit"
-base_url = "http://127.0.0.1:8847/v1"
 family = "gemma4"
 # Tokens per screenshot, by kind, at any viewport, two marker tokens included: Gemma 4's trained
 # 560 and 1120 soft-token budgets. Activity-screenshots are cheap on purpose: the model pulls any

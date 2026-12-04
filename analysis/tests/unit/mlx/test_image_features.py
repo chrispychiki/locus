@@ -158,12 +158,12 @@ class TestInstall:
         monkeypatch.setattr(features, "EXPECTED_CALL_SHA256", "0" * 64)
         before = VisionModel.__call__
         with pytest.raises(Refused, match="upstream drift"):
-            install_image_features(1000)
+            install_image_features(KeptFeatures(1000))
         assert VisionModel.__call__ is before
 
     def test_installs_against_the_pinned_upstream(self):
         before = VisionModel.__call__
-        install_image_features(1000)
+        install_image_features(KeptFeatures(1000))
         assert VisionModel.__call__ is not before
 
 
@@ -223,7 +223,7 @@ class TestOutputIdentity:
         reference = VisionModel.__call__(model, pixels, grid)
         mx.eval(reference[0], *reference[1])
 
-        install_image_features(10_000)
+        install_image_features(KeptFeatures(10_000))
         merged, deep = model(pixels, grid)
         assert merged.shape == reference[0].shape
         assert mx.allclose(merged, reference[0], atol=1e-5, rtol=1e-5)
@@ -238,7 +238,7 @@ class TestOutputIdentity:
         pixels, grid = batch(images, ROWS, [0])
         reference = VisionModel.__call__(model, pixels, grid)
 
-        install_image_features(10_000)
+        install_image_features(KeptFeatures(10_000))
         merged, deep = model(pixels, grid)
         assert mx.array_equal(merged, reference[0])
         assert deep == []
@@ -252,7 +252,7 @@ class TestOutputIdentity:
 
         # The stand-in has its own source, so the pin is lifted for it.
         monkeypatch.setattr(patching, "expect_source", lambda *a, **k: None)
-        install_image_features(10_000)
+        install_image_features(KeptFeatures(10_000))
         assert VisionModel.__call__(object(), "pixels", None) == "upstream"
         assert seen == [("pixels", None)]
 
@@ -261,7 +261,7 @@ class TestHistoryNeverChangesWhatARequestIsHanded:
     """Every request below is answered twice: by a tower that keeps nothing, and by one whose kept set holds whatever the requests before it left. The two must agree bit for bit."""
 
     def serve(self, model, images, bound, requests):
-        install_image_features(bound)
+        install_image_features(KeptFeatures(bound))
         try:
             out = []
             for order in requests:
@@ -306,7 +306,7 @@ class TestHistoryNeverChangesWhatARequestIsHanded:
         """Guards the checks above against passing because nothing was ever kept."""
         model = tiny_vision_model()
         images = patch_rows(ROWS)
-        install_image_features(10_000)
+        install_image_features(KeptFeatures(10_000))
         model(*batch(images, ROWS, [0, 1, 2]))
         assert _counts(features.last_encode) == {"images": 3, "encoded": 3}
         model(*batch(images, ROWS, [2, 0, 3]))

@@ -6,9 +6,9 @@ its citations validated mechanically with a repair turn only on violation.
 Measurement (the oracle) is a separate concern, so this verifies the engine's own
 output — a cited answer, its screenshots, its provenance — and stops there.
 
-Gated on the bundled mlx server, run on whichever local model it holds (free, local
-weights, screenshots handed over as file paths); the identical wiring runs on Gemini
-but spends money, so the free local run is the one in the suite. Server down → the test skips with the boot command.
+Run on the bundled mlx server, on the card the suite is given (free, local weights,
+screenshots handed over as file paths); the identical wiring runs on Gemini but spends
+money, so the free local run is the one in the suite.
 """
 
 import json

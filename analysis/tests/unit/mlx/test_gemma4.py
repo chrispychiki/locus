@@ -4,6 +4,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from locus.analysis.mlx import gemma4
+from locus.analysis.mlx.image_features import KeptFeatures
 from mlx_vlm.models.gemma4 import language, processing_gemma4
 
 PATCH, POOL = 16, 3
@@ -528,7 +529,7 @@ def per_image_encode(monkeypatch):
 
     def install(bound):
         monkeypatch.setattr(VisionModel, "__call__", original)
-        gemma4.install_image_features(bound)
+        gemma4.install_image_features(KeptFeatures(bound))
         return original
 
     return install

@@ -1,47 +1,20 @@
 """One-shot probe of the local MLX server: send a prompt, print the reply.
 
-The hand check that the server answers, that an image lands, that a schema comes back — one request, one exit. It is not how analysis calls the server: it sends no sampling, so every omitted field falls to upstream's own defaults (the checkpoint's generation config, then upstream's schema), which makes it a view of raw upstream behavior. The model is whatever the server has loaded (asked once via /health) and stated explicitly in the request. Image paths anywhere in the prompt are sent as images (client and server share a filesystem). Target is the address every local card's base_url names (sole_bind); LOCUS_MLX_URL overrides.
+The hand check that a model loads and answers, that an image lands, that a schema comes back — one request, one exit. It starts the server when it is not up, as an analysis does (lifecycle.up), and leaves it up, saying so as it exits. It has the model's files on this machine before it sends, downloading what is missing itself, the way the server's load would, so a first download holds neither the server nor anyone waiting on it. It is not how analysis calls the server: it sends no sampling, so every omitted field falls to upstream's own defaults (the checkpoint's generation config, then upstream's schema), which makes it a view of raw upstream behavior. Image paths anywhere in the prompt are sent as images (client and server share a filesystem).
 
 Usage:
-    locus-mlx-chat --prompt "what is in /abs/path/image.png?"
-    locus-mlx-chat --prompt "count the vowels in banana" --json-schema '{"type":"object","properties":{"vowels":{"type":"integer"}}}'
-    locus-mlx-chat --prompt "say hello" --no-think --verbose
+    locus-mlx-chat --model <card> --prompt "what is in /abs/path/image.png?"
+    locus-mlx-chat --model <card> --prompt "count the vowels in banana" --json-schema '{"type":"object","properties":{"vowels":{"type":"integer"}}}'
+    locus-mlx-chat --model <card> --prompt "say hello" --no-think --verbose
 """
 
 import argparse
 import json
 import os
-import sys
-import urllib.request
 
 from locus.evidence.refusal import Refused
 
-from .serve import sole_bind
-
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".heif"}
-
-# The server is local by construction, so no proxy configured in the environment
-# may sit between this probe and it.
-_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-def server_url() -> str:
-    override = os.environ.get("LOCUS_MLX_URL")
-    if override:
-        return override
-    host, port = sole_bind()
-    return f"http://{host}:{port}"
-
-
-def loaded_model(server: str) -> str:
-    with _direct.open(f"{server}/health", timeout=5) as response:
-        model = json.loads(response.read()).get("loaded_model")
-    if not model:
-        raise RuntimeError(
-            "server is up but reports no loaded model — boot it via "
-            "locus-mlx-serve, which preloads the variant's repo"
-        )
-    return model
 
 
 def image_paths(text: str) -> list[str]:
@@ -70,9 +43,21 @@ def main() -> None:
 
 def _probe() -> None:
     import openai
+    from locus.evidence.speak import say
+
+    from ..model.cards import local_card
+    from ..model.openai_compat import openai_client
+    from . import lifecycle, require_extra, serve
+    from .count import _local_files
 
     parser = argparse.ArgumentParser(
         description="Send one prompt to the local MLX server (OpenAI /v1/chat/completions) and print the reply."
+    )
+    parser.add_argument(
+        "--model",
+        "-m",
+        required=True,
+        help="The local card whose model answers.",
     )
     parser.add_argument(
         "--prompt",
@@ -98,7 +83,19 @@ def _probe() -> None:
         help="Print the whole response body (usage, timings) instead of the reply",
     )
     args = parser.parse_args()
-    server = server_url()
+    card = local_card(args.model)
+    lifecycle.remind_at_exit()
+    try:
+        _local_files(card.model)
+    except Refused:
+        say(f"{card.model} is not on this machine yet: downloading it")
+    require_extra("mlx_vlm")
+    from mlx_vlm.utils import get_model_path
+
+    # Every file the server's load reads, by the server's own fetch: what an interrupted download
+    # left out too.
+    get_model_path(card.model)
+    lifecycle.up()
 
     content: list = [
         {"type": "image_url", "image_url": {"url": os.path.abspath(path)}}
@@ -106,14 +103,14 @@ def _probe() -> None:
     ]
     content.append({"type": "text", "text": args.prompt})
     params: dict = {
-        "model": loaded_model(server),
+        "model": card.model,
         "messages": [
             {"role": "system", "content": args.system},
             {"role": "user", "content": content},
         ],
         "stream": False,
         "extra_body": {"enable_thinking": not args.no_think},
-        "timeout": 21600,
+        "extra_headers": serve.carried(card),
     }
     if args.json_schema:
         params["response_format"] = {
@@ -121,19 +118,13 @@ def _probe() -> None:
             "json_schema": {"schema": _load_schema(args.json_schema)},
         }
 
-    client = openai.OpenAI(
-        base_url=f"{server}/v1",
-        api_key="local",
-        http_client=openai.DefaultHttpxClient(trust_env=False),
-    )
+    client = openai_client(timeout=21600)
     try:
         raw = client.chat.completions.with_raw_response.create(**params)
-    except openai.APIConnectionError:
-        print(
-            f"No server at {server} — boot it with locus-mlx-serve.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    except openai.APIStatusError as refused:
+        raise Refused(
+            f"the server answered {refused.status_code}: {refused.response.text}"
+        ) from None
     if args.verbose:
         print(json.dumps(raw.http_response.json(), indent=2))
         return

@@ -27,7 +27,8 @@ data/                                                everything the deployment a
         *.html                                       the default pages browse open composes at derived
                                                      names, and the agent's own pages under their own names
     analyses/…                                       analysis directories — one per run (analysis/README.md)
-    mlx/                                             the local model server's logs (analysis/README.md)
+    mlx/                                             the local model server's socket and logs, none of it
+                                                     deletable while it runs (analysis/README.md)
     cache/                                           caches and a command's scratch, any of it deletable while
                                                      no Locus command runs, at the cost given for each
         ruff/  pytest/                               the tools' own; they rebuild them

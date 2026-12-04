@@ -1,15 +1,17 @@
 """Unit tests for the thin layer — no model, no server, no GPU."""
 
 import asyncio
+import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from _analysis_support import relocating
 from _support import own_deployment
 from locus.analysis.mlx import serve
 from locus.analysis.mlx.serve import (
@@ -22,6 +24,14 @@ from locus.evidence.refusal import Refused
 
 # A generating route — what the middlewares gate.
 CHAT = {"type": "http", "path": "/v1/chat/completions"}
+
+SERVED = "mlx-community/Served-Model"
+SETTINGS = {"family": "qwen3", "env": {**serve.SERVER_ENV, "MAX_KV_SIZE": "1000"}}
+
+
+def carrying(settings):
+    """The headers of a chat request that carries `settings`."""
+    return [(serve.SETTINGS_HEADER.encode(), json.dumps(settings).encode())]
 
 
 def run_asgi(middleware, scope, messages):
@@ -46,7 +56,7 @@ def http_scope(method="POST", path="/v1/chat/completions", headers=None):
         "type": "http",
         "method": method,
         "path": path,
-        "headers": headers or [(b"content-length", b"0")],
+        "headers": carrying(SETTINGS) if headers is None else headers,
     }
 
 
@@ -312,103 +322,6 @@ class TestHealthMemoryMiddleware:
         assert sent == [{"type": "http.response.body", "body": b"raw"}]
 
 
-def free_port() -> int:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
-
-
-class TestRunPortGuarded:
-    @pytest.fixture(autouse=True)
-    def isolate(self, monkeypatch, tmp_path):
-        self.pidfile = tmp_path / "server.pid"
-        monkeypatch.setattr(serve, "PIDFILE", self.pidfile)
-        self.launches = []
-        import uvicorn
-
-        monkeypatch.setattr(
-            uvicorn, "run", lambda app, **kw: self.launches.append((app, kw))
-        )
-
-    def test_alive_prior_pid_refuses_boot(self, capsys):
-        self.pidfile.write_text(str(os.getpid()))
-        with pytest.raises(SystemExit):
-            serve.serve_guarded(object(), free_port())
-        assert "still alive" in capsys.readouterr().out
-        assert self.launches == []
-        assert self.pidfile.exists()
-
-    def test_stale_pidfile_removed_then_boots(self):
-        dead = subprocess.Popen(["true"])
-        dead.wait()
-        self.pidfile.write_text(str(dead.pid))
-        app = object()
-        port = free_port()
-        serve.serve_guarded(app, port)
-        assert self.launches == [(app, {"host": "127.0.0.1", "port": port})]
-        assert not self.pidfile.exists()
-
-    def test_a_prior_server_we_may_not_signal_is_alive_not_dead(
-        self, capsys, monkeypatch
-    ):
-        """EPERM from kill(pid, 0) is the kernel confirming the process exists and refusing us the
-        signal — which is exactly what a server booted under sudo looks like to a later unprivileged
-        boot, and the README's own first step is a sudo sysctl. Read as death it removes the pidfile
-        and boots a second resident model, and two resident models is the state the machine does not
-        come back from."""
-
-        def refuse(pid, sig):
-            raise PermissionError(1, "Operation not permitted")
-
-        monkeypatch.setattr(serve.os, "kill", refuse)
-        self.pidfile.write_text("4242")
-
-        with pytest.raises(SystemExit):
-            serve.serve_guarded(object(), free_port())
-
-        assert "alive" in capsys.readouterr().out
-        assert self.launches == []
-        assert self.pidfile.exists()  # never removed as stale
-
-    def test_foreign_port_holder_refuses_boot(self, capsys):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(1)
-        port = sock.getsockname()[1]
-        try:
-            with pytest.raises(SystemExit):
-                serve.serve_guarded(object(), port)
-        finally:
-            sock.close()
-        assert "non-locus process" in capsys.readouterr().out
-        assert self.launches == []
-
-    def test_pidfile_written_during_run_and_cleaned_after(self, monkeypatch):
-        observed = {}
-        import uvicorn
-
-        monkeypatch.setattr(
-            uvicorn,
-            "run",
-            lambda app, **kw: observed.update(pid=self.pidfile.read_text().strip()),
-        )
-        serve.serve_guarded(object(), free_port())
-        assert observed["pid"] == str(os.getpid())
-        assert not self.pidfile.exists()
-
-    def test_exit_never_clobbers_a_successors_pidfile(self, monkeypatch):
-        """A dying server may only remove its own claim: stop-server.sh can have cleared the pidfile and a successor claimed it while this process winds down, and unlinking the successor's claim would license a third boot beside it — two resident models."""
-        import uvicorn
-
-        monkeypatch.setattr(
-            uvicorn, "run", lambda app, **kw: self.pidfile.write_text("31337")
-        )
-        serve.serve_guarded(object(), free_port())
-        assert self.pidfile.read_text() == "31337"
-
-
 class TestWiredCap:
     """The sysctl half of the boot guard: iogpu.wired_limit_mb is the operator's dial and the only memory ceiling the boot accepts — a failed or unset read must abort, never read as a zero the boot would take for a limit."""
 
@@ -443,15 +356,11 @@ class TestGeneratingRoutes:
     def test_chat_completions_gated(self, path):
         assert serve.generating(http_scope(path=path))
 
-    @pytest.mark.parametrize("path", ["/health", "/v1/models", "/models"])
-    def test_served_reads_free(self, path):
-        assert not serve.generating(http_scope(path=path))
+    def test_health_is_free(self):
+        assert not serve.generating(http_scope(path="/health"))
 
     def test_lifespan_scope_is_not_a_request(self):
         assert not serve.generating({"type": "lifespan"})
-
-
-SERVED = "mlx-community/Served-Model"
 
 
 def json_response(status, payload):
@@ -493,11 +402,28 @@ def chat_body(**fields):
 
 
 class TestServedOnly:
-    """Upstream swaps its resident weights for whatever model a request names and serves routes nothing here calls, so the server answers only for the model it booted, on the routes its clients use."""
+    """Upstream serves whatever model a request names, on its own settings, and routes nothing here calls, so the server answers only Locus's own clients, on the routes they use and the settings they carry."""
+
+    def refusal(self, scope, **fields) -> str:
+        """Why a chat request was refused, before it reached upstream."""
+        reached = []
+
+        async def inner(scope, receive, send):
+            reached.append(True)
+
+        sent = run_asgi(
+            serve.ServedOnlyMiddleware(inner),
+            scope,
+            [{"type": "http.request", "body": chat_body(**fields)}],
+        )
+        status, payload = response_of(sent)
+        assert (reached, status) == ([], 400)
+        return payload["detail"]
 
     @pytest.mark.parametrize(
         "path",
         [
+            "/v1/models",
             "/v1/responses",
             "/v1/messages",
             "/v1/messages/count_tokens",
@@ -521,13 +447,11 @@ class TestServedOnly:
         async def inner(scope, receive, send):
             reached.append(scope["path"])
 
-        sent = run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED), http_scope(path=path), []
-        )
+        sent = run_asgi(serve.ServedOnlyMiddleware(inner), http_scope(path=path), [])
         status, payload = response_of(sent)
         assert reached == []
         assert status == 404
-        assert SERVED in payload["detail"] and path in payload["detail"]
+        assert path in payload["detail"]
         assert "/v1/chat/completions" in payload["detail"]
 
     def test_a_websocket_is_refused(self):
@@ -537,13 +461,14 @@ class TestServedOnly:
             reached.append(scope)
 
         sent = run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED),
+            serve.ServedOnlyMiddleware(inner),
             {"type": "websocket", "path": "/v1/realtime"},
             [],
         )
         assert reached == []
         ((close),) = sent
-        assert close["type"] == "websocket.close" and SERVED in close["reason"]
+        assert close["type"] == "websocket.close"
+        assert "/v1/realtime is not served" in close["reason"]
 
     def test_lifespan_passes(self):
         reached = []
@@ -551,15 +476,13 @@ class TestServedOnly:
         async def inner(scope, receive, send):
             reached.append(scope["type"])
 
-        run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED), {"type": "lifespan"}, []
-        )
+        run_asgi(serve.ServedOnlyMiddleware(inner), {"type": "lifespan"}, [])
         assert reached == ["lifespan"]
 
     @pytest.mark.parametrize("path", ["/health", "/v1/chat/completions"])
     def test_served_routes_reach_upstream(self, path):
         sent = run_asgi(
-            serve.ServedOnlyMiddleware(json_response(200, {"ok": True}), served=SERVED),
+            serve.ServedOnlyMiddleware(json_response(200, {"ok": True})),
             http_scope(path=path),
             [{"type": "http.request", "body": chat_body()}],
         )
@@ -575,7 +498,7 @@ class TestServedOnly:
 
         body = chat_body(max_tokens=4)
         run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED),
+            serve.ServedOnlyMiddleware(inner),
             http_scope(),
             [
                 {"type": "http.request", "body": body[:10], "more_body": True},
@@ -588,58 +511,105 @@ class TestServedOnly:
             {"type": "http.disconnect"},
         ]
 
+    @pytest.mark.parametrize("model", [None, "", 5])
+    def test_a_request_that_names_no_model_is_refused(self, model):
+        assert repr(model) in self.refusal(http_scope(), model=model)
+
     @pytest.mark.parametrize(
-        "fields",
-        [{"model": "mlx-community/Other"}, {"model": None}, {"model": SERVED.lower()}],
+        "settings",
+        [
+            None,
+            [],
+            {},
+            {"family": "qwen3"},
+            {**SETTINGS, "family": "llama"},
+            {**SETTINGS, "family": ["qwen3"]},
+            {**SETTINGS, "more": 1},
+            {**SETTINGS, "env": "MAX_KV_SIZE"},
+            {**SETTINGS, "env": serve.SERVER_ENV},
+            {**SETTINGS, "env": {"MAX_KV_SIZE": "1000"}},
+            *(
+                {**SETTINGS, "env": {**SETTINGS["env"], **change}}
+                for change in (
+                    {"APC_ENABLED": "1"},
+                    {"MLX_TRUST_REMOTE_CODE": "true"},
+                    {"MAX_KV_SIZE": 1000},
+                    {"MAX_KV_SIZE": "0"},
+                    {"MAX_KV_SIZE": "-1"},
+                    {"MAX_KV_SIZE": "many"},
+                    {"MAX_KV_SIZE": "9" * 5000},
+                    {"MLX_VLM_THINKING_START_TOKEN": "<\0>"},
+                    {"MLX_VLM_THINKING_END_TOKEN": "\ud800"},
+                    {"MLX_VLM_THINKING_END_TOKEN": None},
+                )
+            ),
+        ],
     )
-    def test_a_request_for_another_model_is_refused(self, fields):
-        reached = []
+    def test_settings_this_server_does_not_serve_under_are_refused(self, settings):
+        """Only a family it patches, a context and thinking markers are a request's to choose; the server's own settings are the ones its patches are for."""
+        said = self.refusal(http_scope(headers=carrying(settings)))
+        assert serve.SETTINGS_HEADER in said and "locus-mlx-chat" in said
 
-        async def inner(scope, receive, send):
-            reached.append(True)
-
-        sent = run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED),
-            http_scope(),
-            [{"type": "http.request", "body": chat_body(**fields)}],
-        )
-        status, payload = response_of(sent)
-        assert reached == []
-        assert status == 400
-        assert (
-            SERVED in payload["detail"] and repr(fields["model"]) in payload["detail"]
-        )
-
-    def test_a_request_without_a_model_is_refused(self):
-        import json
-
-        sent = run_asgi(
-            serve.ServedOnlyMiddleware(json_response(200, {}), served=SERVED),
-            http_scope(),
-            [{"type": "http.request", "body": json.dumps({"messages": []}).encode()}],
-        )
-        status, payload = response_of(sent)
-        assert status == 400 and SERVED in payload["detail"]
+    @pytest.mark.parametrize(
+        "headers", [[], [(serve.SETTINGS_HEADER.encode(), b"not json \xff")]]
+    )
+    def test_a_request_that_carries_no_settings_is_refused(self, headers):
+        assert serve.SETTINGS_HEADER in self.refusal(http_scope(headers=headers))
 
     def test_an_adapter_is_refused(self):
+        assert "/tmp/lora" in self.refusal(http_scope(), adapter_path="/tmp/lora")
+
+    def test_a_request_counted_on_another_runtime_is_told_to_restart_before_its_settings_are_read(
+        self,
+    ):
+        """After an update its settings can differ from the server's for that reason alone, so what it is told is the restart that serves it, and not that its settings are wrong."""
+        reached = []
+
+        async def inner(scope, receive, send):
+            reached.append(True)
+
+        headers = [
+            *carrying({"family": "another"}),
+            (serve.RUNTIME_HEADER.encode(), b"updated"),
+        ]
+        sent = run_asgi(
+            serve.ServedOnlyMiddleware(inner, started_on="started"),
+            http_scope(headers=headers),
+            [{"type": "http.request", "body": chat_body()}],
+        )
+        status, payload = response_of(sent)
+        assert (reached, status) == ([], 409)
+        assert payload["detail"].endswith(serve.RESTART)
+
+    def test_a_request_that_carries_no_runtime_is_refused(self):
         reached = []
 
         async def inner(scope, receive, send):
             reached.append(True)
 
         sent = run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED),
+            serve.ServedOnlyMiddleware(inner, started_on="started"),
             http_scope(),
-            [{"type": "http.request", "body": chat_body(adapter_path="/tmp/lora")}],
+            [{"type": "http.request", "body": chat_body()}],
         )
         status, payload = response_of(sent)
-        assert reached == []
-        assert status == 400
-        assert SERVED in payload["detail"] and "/tmp/lora" in payload["detail"]
+        assert (reached, status) == ([], 400)
+        assert serve.RUNTIME_HEADER in payload["detail"]
+
+    def test_a_request_counted_on_the_servers_runtime_is_served(self):
+        headers = [*carrying(SETTINGS), (serve.RUNTIME_HEADER.encode(), b"started")]
+        sent = run_asgi(
+            serve.ServedOnlyMiddleware(
+                json_response(200, {"ok": True}), started_on="started"
+            ),
+            http_scope(headers=headers),
+            [{"type": "http.request", "body": chat_body()}],
+        )
+        assert response_of(sent) == (200, {"ok": True})
 
     def test_an_explicit_null_adapter_is_the_served_model(self):
         sent = run_asgi(
-            serve.ServedOnlyMiddleware(json_response(200, {"ok": True}), served=SERVED),
+            serve.ServedOnlyMiddleware(json_response(200, {"ok": True})),
             http_scope(),
             [{"type": "http.request", "body": chat_body(adapter_path=None)}],
         )
@@ -656,26 +626,13 @@ class TestServedOnly:
         ],
     )
     def test_a_request_setting_a_refused_field_is_refused(self, field, value):
-        reached = []
-
-        async def inner(scope, receive, send):
-            reached.append(True)
-
-        sent = run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED),
-            http_scope(),
-            [{"type": "http.request", "body": chat_body(**{field: value})}],
-        )
-        status, payload = response_of(sent)
-        assert reached == []
-        assert status == 400
-        assert SERVED in payload["detail"] and field in payload["detail"]
+        assert field in self.refusal(http_scope(), **{field: value})
 
     @pytest.mark.parametrize("field", sorted(serve.REFUSED_FIELDS))
     @pytest.mark.parametrize("unset", [None, False, ""])
     def test_a_refused_field_left_unset_is_served(self, field, unset):
         sent = run_asgi(
-            serve.ServedOnlyMiddleware(json_response(200, {"ok": True}), served=SERVED),
+            serve.ServedOnlyMiddleware(json_response(200, {"ok": True})),
             http_scope(),
             [{"type": "http.request", "body": chat_body(**{field: unset})}],
         )
@@ -688,7 +645,7 @@ class TestServedOnly:
             heard.append((await receive())["body"])
 
         run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED),
+            serve.ServedOnlyMiddleware(inner),
             http_scope(),
             [{"type": "http.request", "body": b"not json"}],
         )
@@ -701,7 +658,7 @@ class TestServedOnly:
             reached.append(True)
 
         sent = run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED),
+            serve.ServedOnlyMiddleware(inner),
             http_scope(),
             [
                 {"type": "http.request", "body": b'{"mod', "more_body": True},
@@ -710,43 +667,23 @@ class TestServedOnly:
         )
         assert reached == [] and sent == []
 
-    @pytest.mark.parametrize("path", ["/v1/models", "/models"])
-    def test_the_model_list_lists_the_served_model_alone(self, path):
-        listing = {
-            "object": "list",
-            "data": [
-                {"id": "mlx-community/Other", "object": "model"},
-                {"id": SERVED, "object": "model", "loaded": True},
-                {"id": "some/local/dir", "object": "model"},
-            ],
-        }
-        sent = run_asgi(
-            serve.ServedOnlyMiddleware(json_response(200, listing), served=SERVED),
-            http_scope(method="GET", path=path),
-            [],
-        )
-        assert response_of(sent) == (
-            200,
-            {
-                "object": "list",
-                "data": [{"id": SERVED, "object": "model", "loaded": True}],
-            },
-        )
+    @pytest.mark.parametrize("name", ["qwen3.6-35b-a3b-6bit", "gemma-4-26b-a4b-6bit"])
+    def test_a_request_is_served_on_what_its_clients_card_says(self, name):
+        """What a client sends for a card (carried) is what admission is handed, the thinking markers included."""
+        from locus.analysis.model.cards import local_card
 
-    def test_a_model_list_error_passes_through(self):
+        card, scopes = local_card(name), []
+
         async def inner(scope, receive, send):
-            await send({"type": "http.response.start", "status": 500, "headers": []})
-            await send({"type": "http.response.body", "body": b"Internal Server Error"})
+            scopes.append(scope)
 
-        sent = run_asgi(
-            serve.ServedOnlyMiddleware(inner, served=SERVED),
-            http_scope(method="GET", path="/v1/models"),
-            [],
+        sent = [(k.encode(), v.encode()) for k, v in serve.carried(card).items()]
+        run_asgi(
+            serve.ServedOnlyMiddleware(inner),
+            http_scope(headers=sent),
+            [{"type": "http.request", "body": chat_body(model=card.model)}],
         )
-        assert sent == [
-            {"type": "http.response.start", "status": 500, "headers": []},
-            {"type": "http.response.body", "body": b"Internal Server Error"},
-        ]
+        assert scopes[0][serve.MODEL] == (card.model, serve.settings(card))
 
 
 async def _stays():
@@ -769,7 +706,7 @@ class TestAdmission:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             events.append((scope["name"], "exit"))
 
-        middleware = AdmissionMiddleware(inner_app, Admission())
+        middleware = AdmissionMiddleware(inner_app, Admission(), None)
 
         async def noop_send(message):
             pass
@@ -797,7 +734,7 @@ class TestAdmission:
             )
             await gate.wait()
 
-        middleware = AdmissionMiddleware(inner_app, Admission())
+        middleware = AdmissionMiddleware(inner_app, Admission(), None)
 
         async def noop_send(message):
             pass
@@ -825,7 +762,7 @@ class TestAdmission:
                 raise RuntimeError("died in prefill")
             ran.append(scope["name"])
 
-        middleware = AdmissionMiddleware(inner, Admission())
+        middleware = AdmissionMiddleware(inner, Admission(), None)
 
         async def noop_send(message):
             pass
@@ -853,7 +790,7 @@ class TestAdmission:
             ran.append(body["body"])
             await gate.wait()
 
-        middleware = AdmissionMiddleware(inner, Admission())
+        middleware = AdmissionMiddleware(inner, Admission(), None)
 
         async def noop_send(message):
             pass
@@ -915,7 +852,7 @@ class TestAdmission:
             ran.append(scope["name"])
             await gate.wait()
 
-        middleware = AdmissionMiddleware(inner, Admission())
+        middleware = AdmissionMiddleware(inner, Admission(), None)
 
         async def noop_send(message):
             pass
@@ -958,11 +895,11 @@ class TestAdmission:
             await asyncio.sleep(0.02)
             in_flight["n"] -= 1
 
-        middleware = AdmissionMiddleware(inner_app, Admission())
-        models = {"type": "http", "path": "/v1/models"}
+        middleware = AdmissionMiddleware(inner_app, Admission(), None)
+        health = http_scope(method="GET", path="/health")
 
         async def storm():
-            await asyncio.gather(*(middleware(models, None, None) for _ in range(6)))
+            await asyncio.gather(*(middleware(health, None, None) for _ in range(6)))
 
         asyncio.run(storm())
         assert in_flight["max"] > 2
@@ -983,7 +920,6 @@ class TestHealthAdmission:
                 admission.join(None)
 
         asyncio.run(line())
-        admission.running = 1
 
         async def inner(scope, receive, send):
             await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -1002,58 +938,255 @@ class TestHealthAdmission:
         assert payload["admission"] == {"running": 1, "waiting": 4}
 
 
-class TestLoadedAtStartup:
-    """Upstream's startup returns while the model still loads in a task of its own; the server's startup ends only when that load does, and fails with it."""
+class TestModelLoadedOnceAdmitted:
+    """A request has its model loaded once the slot is its own, so a swap never meets a request being served."""
 
-    def startup(self, monkeypatch, failure):
-        import importlib
+    def drive(self, load, scopes, receive=_stays):
+        ran, sent = [], {}
 
-        runtime = importlib.import_module("mlx_vlm.server.app").runtime
-        monkeypatch.setattr(runtime, "preload_in_progress", False)
-        monkeypatch.setattr(runtime, "preload_failures", {})
-        sent = []
+        async def app(scope, receive, send):
+            ran.append(scope["name"])
+            await asyncio.sleep(0.02)
 
-        async def upstream(scope, receive, send):
-            await receive()
-            runtime.preload_in_progress = True
+        class Loaded:
+            def load(self, model, settings):
+                assert (model, settings) == (SERVED, SETTINGS)
+                load(ran)
 
-            async def load():
-                await asyncio.sleep(0.05)
-                if failure:
-                    runtime.preload_failures["text_generation"] = {
-                        "model": "m",
-                        "error": failure,
-                    }
-                sent.append("loaded")
-                runtime.preload_in_progress = False
+        middleware = AdmissionMiddleware(app, Admission(), Loaded())
 
-            asyncio.get_running_loop().create_task(load())
-            await send({"type": "lifespan.startup.complete"})
+        async def run():
+            async def one(name):
+                async def send(message):
+                    sent.setdefault(name, []).append(message)
+
+                scope = {**CHAT, "name": name, serve.MODEL: (SERVED, SETTINGS)}
+                await middleware(scope, receive, send)
+
+            await asyncio.gather(*(one(name) for name in scopes))
+            assert middleware.admission.state() == {"running": 0, "waiting": 0}
+
+        asyncio.run(run())
+        return ran, sent
+
+    def test_each_request_loads_once_the_one_before_it_is_done(self):
+        seen = []
+        ran, _ = self.drive(lambda ran: seen.append(list(ran)), ["a", "b"])
+        assert ran == ["a", "b"]
+        assert seen == [[], ["a"]]
+
+    def test_a_load_that_fails_answers_its_request_and_frees_the_slot(self):
+        loads = []
+
+        def load(ran):
+            loads.append(1)
+            if len(loads) == 1:
+                raise Refused("the model did not load: no such repo")
+
+        ran, sent = self.drive(load, ["a", "b"])
+        assert ran == ["b"]
+        assert response_of(sent["a"]) == (
+            503,
+            {"detail": "the model did not load: no such repo"},
+        )
+
+    def test_a_caller_gone_while_its_model_loaded_is_not_served(self):
+        import time
+
+        calls = []
 
         async def receive():
-            return {"type": "lifespan.startup"}
+            calls.append(1)
+            if len(calls) == 1:
+                return {"type": "http.request", "body": b"{}"}
+            await asyncio.sleep(0.02)
+            return {"type": "http.disconnect"}
 
-        async def send(message):
-            sent.append(message)
+        ran, sent = self.drive(lambda ran: time.sleep(0.1), ["a"], receive)
+        assert (ran, sent) == ([], {})
 
-        middleware = serve.LoadedAtStartupMiddleware(upstream)
-        asyncio.run(middleware({"type": "lifespan"}, receive, send))
-        return sent
+    @pytest.mark.parametrize("cancels", [1, 3])
+    def test_however_often_a_request_is_cancelled_its_load_keeps_the_slot(
+        self, cancels
+    ):
+        loading, go = threading.Event(), threading.Event()
+        events = []
 
-    def test_startup_completes_only_once_the_model_has_loaded(self, monkeypatch):
-        assert self.startup(monkeypatch, None) == [
-            "loaded",
-            {"type": "lifespan.startup.complete"},
+        class Loaded:
+            def load(self, model, settings):
+                events.append(f"load {model}")
+                if model == "a":
+                    loading.set()
+                    go.wait(5)
+                    events.append("a loaded")
+
+        async def app(scope, receive, send):
+            events.append(f"serve {scope['name']}")
+
+        async def noop(message):
+            pass
+
+        async def run():
+            middleware = AdmissionMiddleware(app, Admission(), Loaded())
+            a, b = (
+                asyncio.create_task(
+                    middleware(
+                        {**CHAT, "name": name, serve.MODEL: (name, {})}, _stays, noop
+                    )
+                )
+                for name in ("a", "b")
+            )
+            await asyncio.to_thread(loading.wait, 5)
+            for _ in range(cancels):
+                a.cancel()
+                await asyncio.sleep(0.02)
+            assert a.cancelled(), "only its load is still going"
+            assert middleware.admission.state() == {"running": 1, "waiting": 1}
+            go.set()
+            await b
+
+        asyncio.run(run())
+        assert events == ["load a", "a loaded", "load b", "serve b"]
+
+
+class TestLoadedModel:
+    """One model at a time, and nothing of the last one left for the next."""
+
+    @pytest.fixture(autouse=True)
+    def upstream(self, monkeypatch):
+        import importlib
+
+        import mlx.core as mx
+        from locus.analysis.mlx import count, held_turns
+        from locus.analysis.mlx.image_features import KeptFeatures
+        from mlx_vlm import structured
+
+        self.events = []
+        self.gib = 1.0
+        self.model_gib = 0.0
+        self.leaked = 0.0
+        self.fails = None
+        app = importlib.import_module("mlx_vlm.server.app")
+
+        def unload(group):
+            assert group == "text_generation"
+            if self.model_gib:
+                self.events.append("unload")
+                self.gib += self.leaked - self.model_gib
+                self.model_gib = 0.0
+
+        def load(model, adapter, model_kind):
+            assert (adapter, model_kind) == (None, "text_generation")
+            assert not self.model_gib, "a second model beside the first"
+            assert structured._llg_tokenizer_cache == {}
+            assert self.kept.tokens == 0
+            self.events.append(f"load {model}")
+            if self.fails:
+                raise self.fails
+            self.model_gib = 20.0
+            self.gib += self.model_gib
+            structured._llg_tokenizer_cache[1] = model
+            self.kept.tokens = 5
+
+        monkeypatch.setattr(structured, "_llg_tokenizer_cache", {})
+        monkeypatch.setattr(app, "_unload_model_cache_group", unload)
+        monkeypatch.setattr(app, "get_cached_model", load)
+        monkeypatch.setattr(serve, "footprint", lambda: int(self.gib * 2**30))
+        monkeypatch.setattr(
+            mx, "get_active_memory", lambda: int(self.model_gib * 2**30)
+        )
+        monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+        monkeypatch.setattr(serve, "UNLOAD_S", 0.2)
+        monkeypatch.setattr(
+            count, "set_serving_env", lambda env: self.events.append(env["NAME"])
+        )
+        monkeypatch.setattr(
+            held_turns, "reset", lambda min_suffix: self.events.append("drop held")
+        )
+        self.kept = KeptFeatures(0)
+        self.loaded = serve.LoadedModel(self.kept)
+
+    def settings(self, name, context=100):
+        return {"family": "qwen3", "env": {"MAX_KV_SIZE": str(context), "NAME": name}}
+
+    def test_a_swap_unloads_and_clears_before_it_loads(self):
+        self.loaded.load("a", self.settings("env a"))
+        self.loaded.load("a", self.settings("env a"))
+        self.loaded.load("b", self.settings("env b", context=200))
+        assert self.events == [
+            *("env a", "drop held", "load a"),
+            *("unload", "env b", "drop held", "load b"),
         ]
+        assert self.kept.bound == 200
 
-    def test_a_failed_load_fails_the_startup_with_its_error(self, monkeypatch):
-        sent = self.startup(monkeypatch, "no such repo")
-        assert sent[0] == "loaded"
-        assert sent[1]["type"] == "lifespan.startup.failed"
-        assert "m did not load: no such repo" in sent[1]["message"]
+    def test_the_same_model_on_other_settings_loads_again(self):
+        self.loaded.load("a", self.settings("env a"))
+        self.loaded.load("a", self.settings("edited"))
+        assert self.events[3:] == ["unload", "edited", "drop held", "load a"]
 
-    def test_upstreams_startup_and_load_are_the_pinned_source(self):
-        serve.LoadedAtStartupMiddleware.verify_upstream()
+    def test_memory_that_does_not_come_back_refuses_every_load_until_it_does(self):
+        self.loaded.load("a", self.settings("env"))
+        self.leaked = 15.0
+        for _ in range(2):
+            with pytest.raises(Refused, match=r"15\.0 GiB of it is still held"):
+                self.loaded.load("b", self.settings("env"))
+        assert "load b" not in self.events
+        self.gib -= 15.0
+        self.leaked = 0.0
+        self.loaded.load("b", self.settings("env"))
+        assert self.events[-1] == "load b"
+
+    def test_memory_a_failed_load_left_refuses_the_next(self):
+        self.fails = ValueError("no such repo")
+        with pytest.raises(Refused, match="a did not load: ValueError: no such repo"):
+            self.loaded.load("a", self.settings("env"))
+        self.fails = None
+        self.gib += 9.0
+        with pytest.raises(Refused, match=r"9\.0 GiB of it is still held"):
+            self.loaded.load("a", self.settings("env"))
+        self.gib -= 9.0
+        self.loaded.load("a", self.settings("env"))
+        assert self.loaded.loaded == ("a", self.settings("env"))
+
+    def test_a_failed_load_keeps_none_of_what_had_loaded(self):
+        import gc
+        import weakref
+
+        class Weights:
+            pass
+
+        refs = []
+
+        def failing():
+            weights = Weights()
+            refs.append(weakref.ref(weights))
+            raise ValueError("cut short")
+
+        try:
+            failing()
+        except ValueError as error:
+            self.fails = error
+        with pytest.raises(Refused) as refused:
+            self.loaded.load("a", self.settings("env"))
+        self.fails = None
+        gc.collect()
+        assert refs[0]() is None
+        assert refused.value.__context__ is None
+
+
+def test_the_footprint_counts_what_this_process_holds():
+    """Memory mapped for the test alone: what Python allocates can be memory this process already holds."""
+    import mmap
+
+    before = serve.footprint()
+    with mmap.mmap(-1, 256 * 2**20) as held:
+        for _ in range(256):
+            held.write(os.urandom(2**20))
+        assert serve.footprint() - before > 200 * 2**20
+
+
+def test_what_a_swap_rests_on_is_the_pinned_source():
+    serve.LoadedModel.verify_upstream()
 
 
 class TestReservation:
@@ -1086,7 +1219,7 @@ class TestReservation:
                 await send({"type": "http.response.body", "body": b""})
             events.append(f"{name}-")
 
-        middleware = AdmissionMiddleware(app, Admission())
+        middleware = AdmissionMiddleware(app, Admission(), None)
 
         async def noop(message):
             pass
@@ -1360,23 +1493,30 @@ class TestEmbedStep:
 class TestGpuTracking:
     @pytest.fixture(autouse=True)
     def restore_upstream(self):
-        from mlx_vlm.server import generation
+        from mlx_vlm.server import generation, openai
 
         request_class = generation.QueuedGenerationRequest
         generate = generation.ResponseGenerator.generate
+        run = generation.ResponseGenerator._run_impl
+        get = openai.get_cached_model
         yield
         generation.QueuedGenerationRequest = request_class
         generation.ResponseGenerator.generate = generate
+        generation.ResponseGenerator._run_impl = run
+        openai.get_cached_model = get
+        serve.PLACE.set(None)
 
     @staticmethod
     def _install(monkeypatch, admission, generate):
-        """Track a stand-in for upstream's generate: it has its own source, so the pin is lifted for it; the pin itself is the drift test's subject."""
+        """Track a stand-in for upstream's generate, for a request that holds the slot: it has its own source, so the pin is lifted for it; the pin itself is the drift test's subject."""
         from locus.analysis.mlx import patching
         from mlx_vlm.server import generation
 
         monkeypatch.setattr(patching, "expect_source", lambda *a, **k: None)
         monkeypatch.setattr(generation.ResponseGenerator, "generate", generate)
         serve.install_gpu_tracking(admission)
+        admission._holder = object()
+        serve.PLACE.set(admission._holder)
         return object.__new__(generation.ResponseGenerator)
 
     def test_a_request_counts_from_generate_to_its_first_terminal_message(
@@ -1390,7 +1530,7 @@ class TestGpuTracking:
         seen = {}
 
         def generate(self, prompt):
-            seen["while_preprocessing"] = admission._in_gpu
+            seen["while_preprocessing"] = admission._working
             rqueue = Queue()
             seen["request"] = generation.QueuedGenerationRequest(
                 rqueue=rqueue, raw_inputs={}, prompt_tokens=1, args=None
@@ -1402,17 +1542,17 @@ class TestGpuTracking:
         assert seen["while_preprocessing"] == 1, (
             "counted from the start of generate, before any request is built"
         )
-        assert admission._in_gpu == 1, "still counted once generate has queued it"
+        assert admission._working == 1, "still counted once generate has queued it"
 
         request = seen["request"]
         request.rqueue.put(generation.GenerationContext(uid=0, prompt_tokens=1))
         request.rqueue.put("a token")
-        assert admission._in_gpu == 1, "context and tokens are not the end"
+        assert admission._working == 1, "context and tokens are not the end"
 
         request.rqueue.put(None)
-        assert admission._in_gpu == 0
+        assert admission._working == 0
         request.rqueue.put(None)
-        assert admission._in_gpu == 0, "a second terminal message is not a second drop"
+        assert admission._working == 0, "a second terminal message is not a second drop"
         assert [rqueue.get_nowait() for _ in range(4)][-2:] == [None, None], (
             "every message still reaches the caller"
         )
@@ -1430,7 +1570,7 @@ class TestGpuTracking:
 
         with pytest.raises(ValueError, match="prompt too long"):
             generation.ResponseGenerator.generate(worker, "prompt")
-        assert admission._in_gpu == 0
+        assert admission._working == 0
 
     def test_a_failure_the_loop_reports_drops_the_request_once(self, monkeypatch):
         """The loop's insert failure puts the exception on the rqueue, and generate re-raises it to the caller: the request leaves the count once, by its terminal message."""
@@ -1451,7 +1591,7 @@ class TestGpuTracking:
         worker = self._install(monkeypatch, admission, generate)
         with pytest.raises(RuntimeError, match="insert failed"):
             generation.ResponseGenerator.generate(worker, "prompt")
-        assert admission._in_gpu == 0
+        assert admission._working == 0
 
     def test_the_loops_error_path_drops_the_request_once(self, monkeypatch):
         from queue import Queue
@@ -1471,14 +1611,14 @@ class TestGpuTracking:
         worker = self._install(monkeypatch, admission, generate)
         generation.ResponseGenerator.generate(worker, "a")
         generation.ResponseGenerator.generate(worker, "b")
-        assert admission._in_gpu == 2
+        assert admission._working == 2
 
         first, second = built
         first.rqueue.put(RuntimeError("step failed"))
         first.rqueue.put(None)
-        assert admission._in_gpu == 1, "the error path sends the exception, then None"
+        assert admission._working == 1, "the error path sends the exception, then None"
         second.rqueue.put(None)
-        assert admission._in_gpu == 0
+        assert admission._working == 0
 
     def test_refuses_boot_on_upstream_source_drift(self, monkeypatch):
         from mlx_vlm.server import generation
@@ -1491,19 +1631,73 @@ class TestGpuTracking:
             serve.install_gpu_tracking(Admission())
         assert generation.QueuedGenerationRequest is before
 
+    def test_upstream_work_of_a_request_that_is_over_never_starts(self, monkeypatch):
+        """A thread that only now begins its part of a request whose slot has gone to another: it neither looks its model up, which would swap it in, nor generates."""
+        from mlx_vlm.server import generation, openai
+
+        admission, ran = Admission(), []
+        monkeypatch.setattr(
+            openai, "get_cached_model", lambda *args: ran.append("model")
+        )
+        worker = self._install(
+            monkeypatch, admission, lambda self, prompt: ran.append("generate")
+        )
+        openai.get_cached_model("m", None)
+        assert ran == ["model"] and admission._working == 0
+
+        admission._holder = object()
+        with pytest.raises(RuntimeError, match="no longer holds the slot"):
+            openai.get_cached_model("m", None)
+        with pytest.raises(RuntimeError, match="no longer holds the slot"):
+            generation.ResponseGenerator.generate(worker, "prompt")
+        assert ran == ["model"] and admission._working == 0
+
+    @pytest.mark.parametrize("dies_of", ["RuntimeError", "KeyboardInterrupt"])
+    def test_the_server_ends_when_its_gpu_thread_dies(self, dies_of):
+        """In a process of its own, on a thread running upstream's own _run. A loop that returns, as a stopped one does, leaves the server up."""
+        code = f"""
+import threading, time
+from locus.analysis.mlx import patching, serve
+from mlx_vlm.server.generation import ResponseGenerator as Generator
+
+died = False
+def loop(self):
+    if died:
+        raise {dies_of}("the driver")
+
+patching.expect_source = lambda *a, **k: None
+Generator._run_impl = loop
+serve.install_log_handler()
+serve.install_gpu_tracking(serve.Admission())
+for died in (False, True):
+    generator = object.__new__(Generator)
+    thread = threading.Thread(target=generator._run)
+    thread.start()
+    thread.join()
+    print("still up", flush=True)
+"""
+        done = subprocess.run(
+            [sys.executable, "-c", code],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert (done.returncode, done.stdout) == (1, "still up\n")
+        assert "the GPU thread died" in done.stderr
+        assert f"{dies_of}: the driver" in done.stderr
+
     def test_the_slot_waits_out_a_request_the_gpu_still_holds(self):
         """The response ends — a caller disconnected — while the GPU loop still works on the request: the next request is admitted only when the loop drops it, signalled from the loop's own thread."""
-        import threading
-
         admission = Admission()
         events = []
 
         async def inner(scope, receive, send):
             events.append((scope["name"], "enter"))
             if scope["name"] == "dead":
-                admission.entered_gpu()
+                admission.start_work()
 
-        middleware = AdmissionMiddleware(inner, admission)
+        middleware = AdmissionMiddleware(inner, admission, None)
 
         async def noop_send(message):
             pass
@@ -1518,9 +1712,9 @@ class TestGpuTracking:
             )
             await asyncio.sleep(0.05)
             assert events == [("dead", "enter")], "the next request is not admitted"
-            assert not dead.done(), "the dead request's slot is held"
+            assert dead.done(), "nothing of the request's is left to be cancelled"
             assert admission.state() == {"running": 1, "waiting": 1}
-            gpu = threading.Thread(target=admission.left_gpu)
+            gpu = threading.Thread(target=admission.end_work)
             gpu.start()
             gpu.join()
             await asyncio.gather(dead, nxt)
@@ -1531,7 +1725,9 @@ class TestGpuTracking:
 
     def test_the_slot_frees_at_once_when_the_gpu_holds_nothing(self):
         admission = Admission()
-        middleware = AdmissionMiddleware(lambda s, r, x: asyncio.sleep(0), admission)
+        middleware = AdmissionMiddleware(
+            lambda s, r, x: asyncio.sleep(0), admission, None
+        )
 
         async def noop_send(message):
             pass
@@ -1542,29 +1738,49 @@ class TestGpuTracking:
         asyncio.run(run())
         assert not middleware.admission.serving
 
-    def test_a_cancelled_drain_still_frees_the_slot(self):
-        """The server shutting down cancels a request whose slot is waiting on the GPU: the slot is released, never orphaned."""
+    @pytest.mark.parametrize("ending", ["cancelled", "returns"])
+    def test_a_thread_that_starts_late_does_nothing_during_the_next_request(
+        self, ending
+    ):
+        """The thread was handed its request's context before the request ended, and begins its work only once another request holds the slot."""
         admission = Admission()
-        admission.entered_gpu()
+        late, begin, refused = [], threading.Event(), []
 
         async def inner(scope, receive, send):
-            pass
+            if scope["name"] == "gone":
 
-        middleware = AdmissionMiddleware(inner, admission)
+                def work():
+                    begin.wait(5)
+                    try:
+                        admission.start_work()
+                    except RuntimeError as why:
+                        refused.append(str(why))
+
+                late.append(asyncio.create_task(asyncio.to_thread(work)))
+                if ending == "cancelled":
+                    await asyncio.Event().wait()
+                return
+            assert admission.serving
+            begin.set()
+            await late[0]
+            assert admission._working == 0
+
+        middleware = AdmissionMiddleware(inner, admission, None)
 
         async def noop_send(message):
             pass
 
         async def run():
-            task = asyncio.create_task(middleware(CHAT, _stays, noop_send))
-            await asyncio.sleep(0.02)
-            assert middleware.admission.serving
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert not middleware.admission.serving
+            gone = asyncio.create_task(
+                middleware({**CHAT, "name": "gone"}, _stays, noop_send)
+            )
+            await asyncio.sleep(0.05)
+            gone.cancel()
+            await asyncio.wait({gone})
+            await middleware({**CHAT, "name": "next"}, _stays, noop_send)
 
         asyncio.run(run())
+        assert len(refused) == 1 and "no longer holds the slot" in refused[0]
         assert admission.state() == {"running": 0, "waiting": 0}
 
 
@@ -1655,6 +1871,71 @@ class TestThinkingBudgetDecodePipeline:
         )
 
 
+def test_a_full_serve_log_rolls_under_the_running_server(tmp_path):
+    """In a process that says everything into the log its starter opened, as the server does: past Python's streams too, what it says next is in a new file, the full one kept beside it."""
+    code = (
+        relocating(tmp_path, tmp_path / "lock")
+        + """
+import os, sys
+from locus.analysis.mlx import paths, serve
+
+paths.LOG_MAX_BYTES = 100
+for said in ("a" * 99, "b", "c"):
+    os.write(1, said.encode())
+    serve.roll_own_log()
+sys.stderr.write("d")
+"""
+    )
+    log = tmp_path / "data" / "mlx" / "serve.log"
+    log.parent.mkdir(parents=True)
+    with open(log, "ab") as said:
+        subprocess.run(
+            [sys.executable, "-c", code], check=True, stdout=said, stderr=said
+        )
+    assert log.read_text() == "cd"
+    assert log.with_name("serve.log.1").read_text() == "a" * 99 + "b"
+
+
+@pytest.mark.parametrize("log_rolls", [True, False])
+def test_a_requests_memory_is_let_go_and_its_error_kept_whatever_its_logs_do(
+    monkeypatch, caplog, log_rolls
+):
+    """The buffer cache is cleared when the request's own record of its memory fails, and when the serve log cannot roll, which is said and changes nothing of how the request ended."""
+    import mlx.core as mx
+    from locus.analysis.mlx import paths, telemetry
+
+    class Telemetry:
+        request_id = "r"
+
+        def __init__(self, request_id):
+            pass
+
+        def end(self):
+            if log_rolls:
+                raise OSError("no memory log")
+            return {"max_system_wired_gib": 1, "end": {}}
+
+    def unrolled(log):
+        raise OSError("no room")
+
+    async def inner(scope, receive, send):
+        if not log_rolls:
+            raise RuntimeError("the request's own")
+
+    cleared = []
+    monkeypatch.setattr(telemetry, "MemoryTelemetry", Telemetry)
+    monkeypatch.setattr(mx, "clear_cache", lambda: cleared.append(True))
+    monkeypatch.setattr(mx, "reset_peak_memory", lambda: None)
+    if not log_rolls:
+        monkeypatch.setattr(paths, "LOG_MAX_BYTES", 0)
+        monkeypatch.setattr(paths, "roll_if_full", unrolled)
+    ends = (OSError, "no memory log") if log_rolls else (RuntimeError, "the request")
+    with pytest.raises(ends[0], match=ends[1]):
+        run_asgi(serve.TelemetryMiddleware(inner), CHAT, [])
+    assert cleared == [True]
+    assert ("the serve log did not roll" in caplog.text) is not log_rolls
+
+
 class TestHeifDecode:
     def test_pil_opens_heic_after_install(self, tmp_path):
         """The server is handed bare file paths and loads them with PIL, which cannot open
@@ -1672,95 +1953,81 @@ class TestHeifDecode:
             assert image.size == (32, 24)
 
 
+def test_a_client_sends_the_runtime_it_loaded_though_its_disk_changes(monkeypatch):
+    """Its code is what it imported, which an update on disk after its first request does not change; the server's own check reads the disk afresh."""
+    serve.loaded_runtime.cache_clear()
+    monkeypatch.setattr(serve, "runtime", lambda: "loaded")
+    assert serve.loaded_runtime() == "loaded"
+    monkeypatch.setattr(serve, "runtime", lambda: "updated")
+    assert serve.loaded_runtime() == "loaded"
+    admission = serve.AdmissionMiddleware(None, None, None, started_on="loaded")
+    assert admission.unlike().endswith(serve.RESTART)
+    serve.loaded_runtime.cache_clear()
+
+
 class TestCardDerivation:
     def test_gemmas_card_states_its_channel_markers(self):
         from locus.analysis.mlx.serve import serving_env
+        from locus.analysis.model.cards import local_card
 
-        env = serving_env("gemma-4-26b-a4b-6bit")
+        env = serving_env(local_card("gemma-4-26b-a4b-6bit"))
         assert env["MLX_VLM_THINKING_START_TOKEN"] == "<|channel>"
         assert env["MLX_VLM_THINKING_END_TOKEN"] == "<channel|>"
-        assert "MLX_VLM_THINKING_START_TOKEN" not in serving_env("qwen3.6-35b-a3b-6bit")
-
-    def test_a_cards_bind_is_its_base_urls_host_and_port(self):
-        from _analysis_support import a_local_card
-
-        assert a_local_card(base_url="http://127.0.0.1:9999/v1").bind == (
-            "127.0.0.1",
-            9999,
-        )
-
-    def test_sole_bind_matches_every_bootable_card(self):
-        from locus.analysis.mlx.serve import bind_for, sole_bind
-        from locus.analysis.model.cards import LocalCard, cards_of
-
-        sole = sole_bind()
-        for name in cards_of(LocalCard):
-            assert bind_for(name) == sole
-
-
-def test_the_boot_refuses_a_count_setting_only_its_shell_holds(monkeypatch):
-    """A count-affecting variable the server would inherit but its serving env does not set refuses the boot before anything is loaded: pricing counts with the serving env alone, so the server would count differently from every price. A variable the serving env sets boots, and the serving env's value wins."""
-    from locus.analysis.mlx import serve
-
-    slug = "qwen3.6-35b-a3b-6bit"
-    monkeypatch.setenv("MLX_VLM_ENABLE_THINKING", "0")
-    assert serve.undeclared_count_env(slug) == [], "set by the serving env, which wins"
-
-    monkeypatch.setenv("MLX_VLM_MAX_PIXELS", "65536")
-    monkeypatch.setattr(serve, "install_log_handler", lambda: None)
-
-    def loaded(*args, **kwargs):
-        raise AssertionError("the boot went past the refusal")
-
-    monkeypatch.setattr(serve, "_wired_cap_bytes", loaded)
-    monkeypatch.setattr(serve.sys, "argv", ["locus-mlx-serve", slug])
-    with pytest.raises(SystemExit, match="MLX_VLM_MAX_PIXELS set in the environment"):
-        serve.main()
+        qwen = serving_env(local_card("qwen3.6-35b-a3b-6bit"))
+        assert "MLX_VLM_THINKING_START_TOKEN" not in qwen
 
 
 BOOT_UNTIL_SERVING = """
-import sys
 from pathlib import Path
 import mlx.core as mx
-from locus.analysis.mlx import serve
+import uvicorn
+from locus.analysis.mlx import lifecycle, serve
 from locus.evidence import root
 
-# The deployment it boots in is the test's own, at its cwd (own_deployment, in this process).
+# The deployment its cards are read from is the test's own, at its cwd (own_deployment, in this
+# process).
 root.SOURCE = Path.cwd().resolve()
 
 serve.install_log_handler = lambda: None
 serve._wired_cap_bytes = lambda: 2**30
 mx.set_wired_limit = lambda cap: None
 mx.set_memory_limit = lambda cap: None
-
-def serving(app, port, host):
-    print("serving")
-
-serve.serve_guarded = serving
-serve.refuse_if_resident = lambda port, host: None
-sys.argv = ["locus-mlx-serve", sys.argv[1]]
+lifecycle.claim = lambda: None
+uvicorn.run = lambda app, uds: print("serving")
 serve.main()
+
+from locus.analysis.mlx import count, shared_kv_attention
+from locus.analysis.model.cards import local_card
+
+# Its check runs on the GPU; test_shared_kv_attention proves it.
+shared_kv_attention.differs_from_mlx = lambda context_tokens, gpu: None
+for name in ("gemma-4-26b-a4b-6bit", "qwen3.6-35b-a3b-6bit", "gemma-4-26b-a4b-6bit"):
+    card = local_card(name)
+    count.set_serving_env(serve.serving_env(card))
+    if card.family == "gemma4":
+        serve.prepare_gemma4(card.model, serve.settings(card))
+print("prepared")
 """
 
 
-@pytest.mark.parametrize("slug", ["qwen3.6-35b-a3b-6bit", "gemma-4-26b-a4b-6bit"])
-def test_the_boot_installs_every_patch_for_real(slug, tmp_path, monkeypatch):
-    """The boot in a process of its own, every patch the card's family needs installed, the model's files (and Gemma 4's canonical template) from this machine's Hugging Face cache; only the GPU limits and serving are stubbed. A patch whose own source check finds another patch already applied refuses this boot. It boots in a deployment of its own holding the shipped declarations, so it never reads or writes a real deployment's, wherever the suite runs."""
+def test_the_boot_and_each_load_install_every_patch_for_real(tmp_path, monkeypatch):
+    """The boot in a process of its own with every family's patches, then what each load adds, one after another, the models' files (and Gemma 4's canonical template) from this machine's Hugging Face cache; only the GPU's limits and its check, the lifecycle and serving are stubbed. A patch whose own source check finds another patch already applied refuses. It boots in a deployment of its own holding the shipped declarations, so it never reads or writes a real deployment's, wherever the suite runs."""
     repo = Path(__file__).resolve().parents[4]
     own_deployment(tmp_path, monkeypatch)
     shutil.copytree(repo / "config", tmp_path / "config")
-    env = {**os.environ, **serve.serving_env(slug), "HF_HUB_OFFLINE": "1"}
+    # The deployment it boots in is the test's own, the lock too.
+    boot = relocating(tmp_path, tmp_path / "lock") + BOOT_UNTIL_SERVING
     done = subprocess.run(
-        [sys.executable, "-c", BOOT_UNTIL_SERVING, slug],
+        [sys.executable, "-c", boot],
         check=False,
         capture_output=True,
         text=True,
-        env=env,
+        env={**os.environ, "HF_HUB_OFFLINE": "1"},
         cwd=tmp_path,
         timeout=300,
     )
     assert done.returncode == 0, done.stderr[-2000:]
-    assert done.stdout.strip().endswith("serving")
+    assert done.stdout.split()[-2:] == ["serving", "prepared"]
 
 
 def test_every_supported_family_has_its_patches():
@@ -1771,137 +2038,117 @@ def test_every_supported_family_has_its_patches():
     assert set(serve.FAMILY_PATCHES) == set(get_args(Family))
 
 
-COMMON_PATCHES = {
-    "install_heif_decode",
-    "install_preprocess_serializer",
-    "install_embed_step",
-    "install_prompt_recording",
-    "install_gpu_tracking",
-    "install_presence_penalty",
-    "install_chat_turns",
-    "install_tool_calls",
-    "verify_upstream",
-    "install_held_turns",
-}
-
-
-@pytest.mark.parametrize(
-    ("slug", "family_patches"),
-    [
-        (
-            "qwen3.6-35b-a3b-6bit",
-            {"qwen3.install_image_features", "qwen3.install_fused_attention"},
-        ),
-        (
-            "gemma-4-26b-a4b-6bit",
-            {
-                "gemma4.install_processor_contract",
-                "gemma4.install_reasoning_markers",
-                "gemma4.install_image_features",
-                "gemma4.install_image_scatter",
-                "gemma4.install_image_aligned_prefill",
-                "gemma4.install_shared_kv_attention",
-            },
-        ),
-    ],
-)
-def test_the_boot_installs_every_patch_before_it_serves(
-    monkeypatch, slug, family_patches
-):
-    """Each patch is proven where it lives; this proves the boot runs every one the served family needs, and none of the other family's, before the server takes a request, so a dropped install call cannot pass the suite. The kept image features are bounded at the card's context."""
+def test_the_boot_installs_every_patch_before_it_serves(monkeypatch):
+    """Each patch is proven where it lives; this proves the boot runs every one, every family's among them, before the server takes a request, so a dropped install call cannot pass the suite. The account's one server is claimed before anything else, the imports included; every family keeps its image features in the one set a load resets; and the server listens on its socket and nowhere else."""
     import mlx.core as mx
+    import uvicorn
     from locus.analysis.mlx import (
         chat_turns,
         fused_attention,
         gemma4,
         held_turns,
         image_features,
+        lifecycle,
+        paths,
         presence_penalty,
-        shared_kv_attention,
         tool_calls,
     )
-    from locus.analysis.model.cards import local_card
     from mlx_vlm.server import app as server_app
 
-    for key, value in serve.serving_env(slug).items():
-        monkeypatch.setenv(key, value)
-    monkeypatch.setenv("MLX_VLM_PRELOAD_MODEL", local_card(slug).model)
-    installed = []
-    bounds = []
+    installed, kept = [], []
 
     def recording(name):
         def record(*args, **kwargs):
             installed.append(name)
             if name.endswith("install_image_features"):
-                bounds.extend(args)
+                kept.extend(args)
 
         return record
 
-    for module, name in [
+    ours = [(lifecycle, "claim"), (serve, "require_extra")]
+    patches = [
+        (held_turns, "verify_upstream"),
+        (serve.LoadedModel, "verify_upstream"),
         (serve, "install_heif_decode"),
         (serve, "install_preprocess_serializer"),
         (serve, "install_embed_step"),
         (serve, "install_prompt_recording"),
-        (serve, "install_gpu_tracking"),
         (presence_penalty, "install_presence_penalty"),
         (chat_turns, "install_chat_turns"),
         (tool_calls, "install_tool_calls"),
-        (held_turns, "verify_upstream"),
+        (image_features, "install_image_features"),
+        (fused_attention, "install_fused_attention"),
+        (gemma4, "install_reasoning_markers"),
+        (gemma4, "install_image_features"),
+        (gemma4, "install_image_scatter"),
+        (gemma4, "install_image_aligned_prefill"),
+        (serve, "install_gpu_tracking"),
         (held_turns, "install_held_turns"),
-        (serve, "refuse_if_resident"),
-        (serve, "serve_guarded"),
-    ]:
-        monkeypatch.setattr(module, name, recording(name))
-    for family, module, name in [
-        ("qwen3", image_features, "install_image_features"),
-        ("qwen3", fused_attention, "install_fused_attention"),
-        ("gemma4", gemma4, "install_processor_contract"),
-        ("gemma4", gemma4, "install_reasoning_markers"),
-        ("gemma4", gemma4, "install_image_features"),
-        ("gemma4", gemma4, "install_image_scatter"),
-        ("gemma4", gemma4, "install_image_aligned_prefill"),
-        ("gemma4", shared_kv_attention, "install_shared_kv_attention"),
-    ]:
-        monkeypatch.setattr(module, name, recording(f"{family}.{name}"))
-    # The step reads the model's config, from the Hub when it is not cached; prefill_step is
-    # proven where it lives.
-    monkeypatch.setattr(gemma4, "prefill_step", lambda model, default: default)
+    ]
+    names = [f"{owner.__name__}.{name}" for owner, name in [*ours, *patches]]
+    for (owner, name), full in zip([*ours, *patches], names, strict=True):
+        monkeypatch.setattr(owner, name, recording(full))
     monkeypatch.setattr(serve, "install_log_handler", lambda: None)
     monkeypatch.setattr(serve, "_wired_cap_bytes", lambda: 2**30)
     monkeypatch.setattr(mx, "set_wired_limit", lambda cap: None)
     monkeypatch.setattr(mx, "set_memory_limit", lambda cap: None)
-    monkeypatch.setattr(server_app, "add_middleware", lambda *args, **kwargs: None)
-    monkeypatch.setattr(serve.sys, "argv", ["locus-mlx-serve", slug])
+    added = {}
+    monkeypatch.setattr(
+        server_app,
+        "add_middleware",
+        lambda kind, **kwargs: added.update({kind: kwargs}),
+    )
+    monkeypatch.setattr(
+        uvicorn, "run", lambda app, **listens: installed.append(listens)
+    )
 
     serve.main()
 
-    assert installed[0] == "refuse_if_resident", (
-        "a boot the guard refuses does GPU work beside the resident server"
-    )
-    assert installed[-1] == "serve_guarded"
-    assert set(installed[1:-1]) == COMMON_PATCHES | family_patches
-    assert bounds == [local_card(slug).context_tokens]
+    assert installed == [*names, {"uds": str(paths.socket_path())}]
+    shared = added[AdmissionMiddleware]["loaded"].kept
+    assert kept == [shared, shared] and kept[0] is kept[1] is shared
 
 
-def test_a_shared_kv_difference_is_served_on_mlx_and_logged(monkeypatch, caplog):
-    """Where the shared-KV kernels do not give mlx's bits, the boot goes on, serving through mlx's own kernel, and its log names the difference."""
-    from locus.analysis.mlx import gemma4, shared_kv_attention
+@pytest.fixture
+def prepared(monkeypatch):
+    """prepare_gemma4 with what it installs replaced by fakes: the calls they get, and the difference the shared-KV check reports."""
+    from locus.analysis.mlx import gemma4, held_turns, shared_kv_attention
 
-    for name in (
-        "install_processor_contract",
-        "install_reasoning_markers",
-        "install_image_features",
-        "install_image_scatter",
-        "install_image_aligned_prefill",
-    ):
-        monkeypatch.setattr(gemma4, name, lambda *args: None)
+    calls, difference = {}, []
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "2048")
     monkeypatch.setattr(
-        shared_kv_attention,
-        "install_shared_kv_attention",
-        lambda context_tokens: "7 of 8192 output values differ",
+        gemma4, "install_processor_contract", lambda: calls.update(processor=True)
     )
+    monkeypatch.setattr(gemma4, "prefill_step", lambda model, default: 2 * default)
+    monkeypatch.setattr(
+        held_turns, "reset", lambda min_suffix: calls.update(min_suffix=min_suffix)
+    )
+
+    def checked(context_tokens):
+        calls["context"] = context_tokens
+        return difference[0] if difference else None
+
+    monkeypatch.setattr(shared_kv_attention, "install_shared_kv_attention", checked)
+    settings = {
+        "family": "gemma4",
+        "env": {"PREFILL_STEP_SIZE": "2048", "MAX_KV_SIZE": "1000"},
+    }
+    return calls, difference, lambda: serve.prepare_gemma4("m", settings)
+
+
+def test_a_gemma_load_sets_its_own_step_and_checks_its_own_context(prepared):
+    calls, _, prepare = prepared
+    prepare()
+    assert os.environ["PREFILL_STEP_SIZE"] == "4096"
+    assert calls == {"processor": True, "min_suffix": 4096, "context": 1000}
+
+
+def test_a_shared_kv_difference_is_served_on_mlx_and_logged(prepared, caplog):
+    """Where the shared-KV kernels do not give mlx's bits, the load goes on, serving through mlx's own kernel, and the log names the difference."""
+    _, difference, prepare = prepared
+    difference.append("7 of 8192 output values differ")
     with caplog.at_level("INFO", logger=serve.logger.name):
-        serve.install_gemma4(1000)
+        prepare()
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 1
     assert "not installed" in warnings[0] and "7 of 8192" in warnings[0]

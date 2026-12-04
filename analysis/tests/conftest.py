@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "evidence" / "tests"))
 
 from _analysis_support import (
+    no_local_server,  # noqa: F401 — autouse fixture
     shipped_card_roster,  # noqa: F401 — autouse fixture
     spend_isolation,  # noqa: F401 — autouse fixture
 )

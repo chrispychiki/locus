@@ -566,7 +566,7 @@ def _analyze(args) -> None:
         started(analysis.dir)
         with saying_into(log) as saying, everything_into(saying):
             _last_word_on_termination(analysis.dir)
-            answered(analysis, question)
+            answered(analysis, question, alone=True)
     echo(log)
 
 

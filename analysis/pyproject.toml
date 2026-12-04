@@ -7,7 +7,10 @@ requires-python = ">=3.12"
 dependencies = [
     "locus-evidence",
     "google-genai>=3.0.0",
-    "openai>=2.41.0",
+    # The HTTP client the openai SDK takes: the local server is reached through one of its own
+    # (model/openai_compat.py).
+    "httpx2>=2.16.0",
+    "openai>=3.0.0",
     "pillow>=12.2.0",
     "playwright>=1.65.2",
     "pydantic>=2.13.4",
@@ -22,12 +25,11 @@ mlx = [
     # its position, and its sampler honors a request's top_k, which the cards claim. It requires
     # mlx 0.32.4, so the two floors move together. There is no ceiling because the lockfile pins
     # what installs: a newer mlx-vlm arrives only through a deliberate upgrade, and the
-    # upstream-keyed patches verify the source they stand in for at boot and refuse to serve on
-    # any other version (mlx/patching.py).
+    # upstream-keyed patches verify the source they stand in for and refuse to serve on any
+    # other version (mlx/patching.py).
     "mlx>=0.32.4; sys_platform == 'darwin'",
     "mlx-vlm>=0.8.1; sys_platform == 'darwin'",
     "uvicorn; sys_platform == 'darwin'",
-    "requests; sys_platform == 'darwin'",
     # HEIC/HEIF decode for the images the server is handed (PIL alone cannot open them);
     # registered process-wide at boot in serve.py.
     "pillow-heif; sys_platform == 'darwin'",
@@ -37,7 +39,6 @@ mlx = [
 
 [project.scripts]
 locus = "locus.analysis.cli:main"
-locus-mlx-serve = "locus.analysis.mlx.serve:main"
 locus-mlx-chat = "locus.analysis.mlx.chat:main"
 
 [dependency-groups]

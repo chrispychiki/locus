@@ -1,5 +1,6 @@
 """The analyses library's own machinery: how a run's ending reaches its caller, its log kept apart from its neighbours' when several run on threads, and the directory it is given."""
 
+import json
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +18,7 @@ from locus.analysis.analyses import (
     price,
     run,
 )
-from locus.evidence.speak import beating, say
+from locus.evidence.speak import beating, say, saying_into
 
 OVER = {
     "model": "m",
@@ -51,6 +52,7 @@ def deployment(tmp_path, monkeypatch):
 
     monkeypatch.setattr(analyses, "_window", window)
     monkeypatch.setattr(analyses, "_local_server", lambda model: None)
+    monkeypatch.setattr(cards, "declared_card", lambda model: None)
     monkeypatch.setattr(cards, "declared_pricing", lambda model: None)
 
     def run_analysis(conn, window, *, out_dir, question, **kwargs):
@@ -90,6 +92,36 @@ def test_a_run_announces_its_directory_and_returns_its_record(deployment, capsys
     log = (Path(record["dir"]) / "analysis.log").read_text()
     assert "asking m" in log
     assert '"headline": "answered' in log.splitlines()[-1]
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_the_reminder_is_a_lone_runs_result_and_a_scripts_exit(
+    deployment, monkeypatch, local
+):
+    """On a local card alone: `locus analyze --run` ends its result with it, and a script asks for it as it exits, its analyses' own results saying nothing of it."""
+    from locus.analysis.mlx import lifecycle
+    from locus.analysis.model import cards
+
+    asked = []
+    card = object.__new__(cards.LocalCard) if local else None
+    monkeypatch.setattr(cards, "declared_card", lambda model: card)
+    monkeypatch.setattr(lifecycle, "still_up", lambda: "still up")
+    monkeypatch.setattr(lifecycle, "remind_at_exit", lambda: asked.append(True))
+
+    def headline(log: Path) -> str:
+        return json.loads(log.read_text().splitlines()[-1])["headline"]
+
+    record = run(priced("answer"))
+    answer = "answered — 1_answer_response.txt"
+    assert headline(Path(record["dir"]) / "analysis.log") == answer
+    assert asked == [True] * local
+
+    with analyses.homed(["s"], "m", 1000) as analysis:
+        log = analysis.dir / "analysis.log"
+        with saying_into(log):
+            analyses.answered(analysis, "answer", alone=True)
+    assert headline(log) == answer + ("; still up" if local else "")
+    assert asked == [True] * local
 
 
 def test_a_refusal_before_the_directory_is_raised_with_no_log(deployment, monkeypatch):

@@ -53,7 +53,7 @@ EXPECTED_LOAD_IMAGE_SHA256 = (
 # reader it reaches upstream through: the image pixel limits (also in the runtime config), the
 # thinking defaults the chat template receives, and the processor-load arguments. A server and a
 # count must read the same values for these, so both take them from the serving env alone
-# (serve.serving_env): the count clears any it inherits, and the server refuses to boot on one.
+# (serve.serving_env) and clear any other that is set (set_serving_env).
 COUNT_ENV = {
     "MLX_VLM_MIN_PIXELS": "get_server_min_pixels",
     "MLX_VLM_MAX_PIXELS": "get_server_max_pixels",
@@ -178,7 +178,7 @@ def _verify_processor(processor, family: str) -> None:
 
 @functools.cache
 def _family(model: str) -> str:
-    """The family of the card naming `model`, which decides the patches the server installs for it (serve.FAMILY_PATCHES) and so how the count sizes and renders."""
+    """The family of the card naming `model`, which decides the patches the server serves it under (serve.FAMILY_PATCHES) and so how the count sizes and renders."""
     from ..model.cards import local_card
 
     return local_card(_slug(model)).family
@@ -196,26 +196,40 @@ def _slug(model: str) -> str:
     )
 
 
+def set_serving_env(env: dict[str, str]) -> None:
+    """Put upstream under the serving env `env` (serve.serving_env), as the server does when it loads a model and the count does while it runs: every setting upstream reads from the environment, its runtime config included. A count-affecting variable the serving env leaves out is cleared (COUNT_ENV), whether this process inherited it or another card's serving env set it."""
+    from mlx_vlm.server import runtime_config
+    from mlx_vlm.server.runtime import runtime
+
+    for key in COUNT_ENV:
+        if key not in env:
+            os.environ.pop(key, None)
+    os.environ.update(env)
+    runtime.config = runtime_config.RuntimeConfig.from_env()
+
+
 _one_count = threading.RLock()
+
+
+def steady_environ() -> dict[str, str]:
+    """This process's own environment, with no serving env a count has put in it for the moment."""
+    with _one_count:
+        return dict(os.environ)
 
 
 @contextmanager
 def _serving(model: str):
-    """Upstream run under the environment the bundled server serves `model` under (serve.serving_env): every setting upstream reads from the environment, its runtime config included, is the server's for the duration — a count-affecting variable the serving env leaves out is cleared, as the server will not boot with one (COUNT_ENV) — and this process's own is back after. The environment and the runtime config are the whole process's, so analyses counting at once on several threads count one at a time."""
-    from mlx_vlm.server import runtime_config
+    """Upstream run under the environment the bundled server serves `model` under (set_serving_env), and this process's own back after. The environment and the runtime config are the whole process's, so analyses counting at once on several threads count one at a time."""
     from mlx_vlm.server.runtime import runtime
 
+    from ..model.cards import local_card
     from .serve import serving_env
 
-    env = serving_env(_slug(model))
-    cleared = [key for key in COUNT_ENV if key not in env]
+    env = serving_env(local_card(_slug(model)))
     with _one_count:
-        before = {key: os.environ.get(key) for key in [*env, *cleared]}
+        before = {key: os.environ.get(key) for key in [*env, *COUNT_ENV]}
         config = runtime.config
-        for key in cleared:
-            os.environ.pop(key, None)
-        os.environ.update(env)
-        runtime.config = runtime_config.RuntimeConfig.from_env()
+        set_serving_env(env)
         try:
             yield
         finally:
@@ -228,7 +242,7 @@ def _serving(model: str):
 
 
 def _local_files(model: str):
-    """Where the model's processor and config files are, read from this machine alone — counting makes no network call. A local directory is itself; a Hub repo is the snapshot the server loads, from the Hugging Face cache its boot fills (upstream's get_model_path, without the fetch)."""
+    """Where the model's processor and config files are, read from this machine alone — counting makes no network call. A local directory is itself; a Hub repo is the snapshot the server loads, from the Hugging Face cache (upstream's get_model_path, without the fetch)."""
     from pathlib import Path
 
     from huggingface_hub import snapshot_download
@@ -246,8 +260,8 @@ def _local_files(model: str):
     except LocalEntryNotFoundError:
         raise Refused(
             f"{model} is not in this machine's Hugging Face cache, and counting "
-            f"reads only what is already here — boot the bundled server on its card "
-            f"once (analysis/scripts/start-server.sh <card>), which downloads it, "
+            f"reads only what is already here — send it a prompt once (`uv run "
+            f"locus-mlx-chat --model <its card> --prompt hi`), which downloads it, "
             f"then count again"
         ) from None
 

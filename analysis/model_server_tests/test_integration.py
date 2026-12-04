@@ -2,23 +2,19 @@
 
 Three levels of proof: reception (prompt_tokens reflect vision tokens), tokenization (accounting stays stable across cache hits), and semantics (the model states visual facts — counts, colors, positions — that exist only in pixels).
 
-Requires the server (uv run locus-mlx-serve <card name>) on the card's endpoint; every test skips when it isn't there. Fixtures are drawn with PIL at test time — nothing binary is committed.
+Fixtures are drawn with PIL at test time — nothing binary is committed.
 
 Contract notes for the upstream server: thinking arrives as `reasoning` (not `reasoning_content`); rich per-request stats live in `timings`, not usage extensions; images travel as plain absolute paths (upstream does not parse file:// for images); structured output is llguidance via response_format json_schema.
 """
 
 import json
-from pathlib import Path
+import os
 
 import pytest
-import requests
-from locus.analysis.mlx.chat import loaded_model
-from locus.analysis.mlx.serve import sole_bind
+from locus.analysis.mlx import serve
+from locus.analysis.model.openai_compat import http_client
 from PIL import Image, ImageDraw
 
-_host, _port = sole_bind()
-SERVER = f"http://{_host}:{_port}"
-CHAT = f"{SERVER}/v1/chat/completions"
 TIMEOUT = 900
 
 COLORS = {
@@ -38,6 +34,24 @@ IMAGE_IN_PROMPT = {
 }
 
 
+def served_model() -> str:
+    """The model of the card the suite runs on (conftest)."""
+    from locus.analysis.model.cards import model_id
+
+    return model_id(os.environ["LOCUS_TEST_CARD"])
+
+
+def post(body):
+    """Send a chat request to the card the suite runs on, carrying its settings as Locus's clients do."""
+    from locus.analysis.model.cards import local_card
+
+    card = local_card(os.environ["LOCUS_TEST_CARD"])
+    with http_client(TIMEOUT) as client:
+        return client.post(
+            "/v1/chat/completions", json=body, headers=serve.carried(card)
+        )
+
+
 def family(card: str) -> str:
     from locus.analysis.model.cards import local_card
 
@@ -53,7 +67,7 @@ def chat(
     stream=False,
 ):
     body = {
-        "model": loaded_model(SERVER),
+        "model": served_model(),
         "messages": messages,
         "max_tokens": max_tokens,
         "enable_thinking": enable_thinking,
@@ -66,19 +80,16 @@ def chat(
             "type": "json_schema",
             "json_schema": {"name": "result", "schema": schema},
         }
-    response = requests.post(CHAT, json=body, timeout=TIMEOUT, stream=stream)
+    response = post(body)
     response.raise_for_status()
     return response
 
 
 def last_rendered_prompt() -> str:
-    """The rendering the server recorded for the last request it took — read from the deployment the server under test was booted in. The record is the latest request's, so a test reading it is marked reads_rendering, which keeps the suite's other requests out until it is done (conftest); a request from outside the suite in between still overwrites it."""
-    from contextlib import chdir
-
+    """The rendering the server recorded for the last request it took. The record is the latest request's, so a test reading it is marked reads_rendering, which keeps the suite's other requests out until it is done (conftest); a request from outside the suite in between still overwrites it."""
     from locus.analysis.mlx.paths import rendered_prompt
 
-    with chdir(Path(__file__).resolve().parents[2]):
-        return rendered_prompt().read_text()
+    return rendered_prompt().read_text()
 
 
 def image_part(path):
@@ -149,7 +160,7 @@ def test_image_counting_and_color_via_schema(tmp_path):
     assert parsed["object_count"] == 4, f"model saw {parsed['object_count']} smileys"
     assert parsed["object_color"] == "red"
     assert response["usage"]["prompt_tokens"] - text_only_tokens == image_tokens(
-        loaded_model(SERVER), 400, 200
+        served_model(), 400, 200
     ), "prompt_tokens do not reflect the image's tokens — image not received"
 
 
@@ -255,25 +266,25 @@ def test_followup_turn_uses_prior_answer(tmp_path):
 def test_streaming_emits_reasoning_then_content_then_usage():
     deltas = {"reasoning": "", "content": ""}
     usage = None
-    with chat(
+    response = chat(
         [{"role": "user", "content": "Name three primary colors, comma-separated."}],
         stream=True,
-    ) as response:
-        for line in response.iter_lines():
-            if not line or not line.startswith(b"data: "):
-                continue
-            payload = line[len(b"data: ") :]
-            if payload == b"[DONE]":
-                break
-            chunk = json.loads(payload)
-            if chunk.get("usage"):
-                usage = chunk["usage"]
-            for choice in chunk.get("choices", []):
-                delta = choice.get("delta", {})
-                if delta.get("reasoning"):
-                    deltas["reasoning"] += delta["reasoning"]
-                if delta.get("content"):
-                    deltas["content"] += delta["content"]
+    )
+    for line in response.iter_lines():
+        if not line.startswith("data: "):
+            continue
+        payload = line.removeprefix("data: ")
+        if payload == "[DONE]":
+            break
+        chunk = json.loads(payload)
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        for choice in chunk.get("choices", []):
+            delta = choice.get("delta", {})
+            if delta.get("reasoning"):
+                deltas["reasoning"] += delta["reasoning"]
+            if delta.get("content"):
+                deltas["content"] += delta["content"]
     assert deltas["reasoning"], "no reasoning deltas streamed"
     assert "red" in deltas["content"].lower()
     assert usage is not None and usage["prompt_tokens"] > 0
@@ -381,7 +392,7 @@ def test_the_in_process_count_is_the_servers_count(tmp_path):
         },
     }
     body = {
-        "model": loaded_model(SERVER),
+        "model": served_model(),
         "messages": [
             {"role": "system", "content": "You read screenshots."},
             {
@@ -423,7 +434,7 @@ def test_the_in_process_count_is_the_servers_count(tmp_path):
         "enable_thinking": True,
         "chat_template_kwargs": {"preserve_thinking": True},
     }
-    served = requests.post(CHAT, json=body, timeout=TIMEOUT)
+    served = post(body)
     served.raise_for_status()
     assert prompt_tokens(body) == served.json()["usage"]["prompt_tokens"]
 
@@ -438,7 +449,7 @@ def pull_conversation(tmp_path) -> dict:
         "function": {"name": "request_screenshots", "arguments": "{}"},
     }
     return {
-        "model": loaded_model(SERVER),
+        "model": served_model(),
         "messages": [
             {"role": "system", "content": "You read screenshots."},
             {"role": "user", "content": "What color is the screen?"},
@@ -471,11 +482,7 @@ def pull_conversation(tmp_path) -> dict:
 
 
 def assert_an_unread_option_is_refused(body):
-    refused = requests.post(
-        CHAT,
-        json={**body, "chat_template_kwargs": {"preserve_thinkng": True}},
-        timeout=TIMEOUT,
-    )
+    refused = post({**body, "chat_template_kwargs": {"preserve_thinkng": True}})
     assert refused.status_code == 400
     assert "never reads" in refused.text
 
@@ -485,7 +492,7 @@ def assert_an_unread_option_is_refused(body):
 def test_every_turn_reaches_the_template_as_it_was_sent(tmp_path):
     """The handler's half of chat_turns.py, read off the rendering the server records: a tool reply's screenshot renders inside the reply, every assistant turn's reasoning renders under preserve_thinking, and a template option the template never reads is refused."""
     body = pull_conversation(tmp_path)
-    requests.post(CHAT, json=body, timeout=TIMEOUT).raise_for_status()
+    post(body).raise_for_status()
     rendered = last_rendered_prompt()
     reply = rendered.split("<tool_response>\n", 1)[1].split("\n</tool_response>", 1)[0]
     assert reply == (
@@ -502,7 +509,7 @@ def test_every_turn_reaches_the_template_as_it_was_sent(tmp_path):
 def test_every_turn_reaches_gemmas_template_as_it_was_sent(tmp_path):
     """The handler's half of chat_turns.py under the template gemma4.py serves, read off the rendering the server records: a tool reply's screenshot renders inside the reply block's quoted string where it was sent, and nowhere else; the tool-call turn's thinking renders past the later user message under preserve_thinking, closed right after its last character (gemma4.py's repair); the answer's thinking, a turn before that message without a tool call, is dropped; and a template option the template never reads is refused."""
     body = pull_conversation(tmp_path)
-    requests.post(CHAT, json=body, timeout=TIMEOUT).raise_for_status()
+    post(body).raise_for_status()
     rendered = last_rendered_prompt()
     assert (
         '<|tool_response>response:request_screenshots{value:<|"|>screenshot at '
@@ -519,34 +526,25 @@ def test_a_conversation_is_served_as_composed_and_never_compacted(served_card):
     from locus.analysis.model.cards import local_card
 
     body = {
-        "model": loaded_model(SERVER),
+        "model": served_model(),
         "messages": [{"role": "user", "content": "Say hi."}],
         "max_tokens": 16,
         "enable_thinking": False,
     }
-    asked = requests.post(
-        CHAT,
-        json={
+    asked = post(
+        {
             **body,
             "context_management": [{"type": "compaction", "compact_threshold": 1}],
-        },
-        timeout=TIMEOUT,
+        }
     )
     assert asked.status_code == 400
     assert "never compacts" in asked.text
 
-    over = requests.post(
-        CHAT,
-        json={
-            **body,
-            "max_tokens": local_card(served_card).context_tokens,
-        },
-        timeout=TIMEOUT,
-    )
+    over = post({**body, "max_tokens": local_card(served_card).context_tokens})
     assert over.status_code == 400
     assert "MAX_KV_SIZE" in over.text
 
-    requests.post(CHAT, json=body, timeout=TIMEOUT).raise_for_status()
+    post(body).raise_for_status()
 
 
 def test_the_clients_pre_send_count_is_what_the_server_reports(tmp_path, served_card):

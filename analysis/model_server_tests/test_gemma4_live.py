@@ -1,10 +1,8 @@
-"""Gemma 4 on the running server: what gemma4.py patches, held to the model's own behavior. Runs only while the server holds a Gemma 4 card."""
+"""Gemma 4 on the real server: what gemma4.py patches, held to the model's own behavior. Runs only on a Gemma 4 card."""
 
 import pytest
-import requests
-from locus.analysis.mlx.chat import loaded_model
 from PIL import Image
-from test_integration import CHAT, COLORS, SERVER, TIMEOUT, chat, image_part
+from test_integration import COLORS, chat, image_part, post, served_model
 
 pytestmark = pytest.mark.family("gemma4")
 
@@ -23,10 +21,9 @@ def test_the_thinking_budget_ends_thinking_at_gemmas_own_marker():
     from locus.analysis.mlx import count
 
     budget = 32
-    response = requests.post(
-        CHAT,
-        json={
-            "model": loaded_model(SERVER),
+    response = post(
+        {
+            "model": served_model(),
             "messages": [
                 {
                     "role": "user",
@@ -36,13 +33,12 @@ def test_the_thinking_budget_ends_thinking_at_gemmas_own_marker():
             "max_tokens": 2048,
             "enable_thinking": True,
             "thinking_budget": budget,
-        },
-        timeout=TIMEOUT,
+        }
     )
     response.raise_for_status()
     message = response.json()["choices"][0]["message"]
-    with count._serving(loaded_model(SERVER)):
-        tokenizer = count._resources(loaded_model(SERVER))[0].tokenizer
+    with count._serving(served_model()):
+        tokenizer = count._resources(served_model())[0].tokenizer
     thought = tokenizer.encode(message["reasoning"], add_special_tokens=False)
     assert len(thought) <= budget + 2, f"{len(thought)} tokens of thinking"
     assert "391" in message["content"]
@@ -67,12 +63,12 @@ def test_an_image_prompt_longer_than_a_prefill_chunk_is_read_in_order(tmp_path):
         }
     )
     body = {
-        "model": loaded_model(SERVER),
+        "model": served_model(),
         "messages": [{"role": "user", "content": parts}],
         "max_tokens": 2048,
         "enable_thinking": True,
     }
-    response = requests.post(CHAT, json=body, timeout=TIMEOUT)
+    response = post(body)
     response.raise_for_status()
     served = response.json()
     assert served["usage"]["prompt_tokens"] == prompt_tokens(body)

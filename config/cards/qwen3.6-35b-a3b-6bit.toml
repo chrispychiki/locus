@@ -1,9 +1,8 @@
 # Field semantics: analysis/src/locus/analysis/model/cards.py.
 conversation = "openai-compatible"
-# The bundled mlx server reads `model`, `context_tokens`, and `base_url` at boot; an edit to them
-# while a server is resident takes effect only at its next boot.
+# An edit takes effect at the next run, for which the bundled mlx server loads the model again when
+# `model`, `family` or `context_tokens` changed.
 model = "mlx-community/Qwen3.6-35B-A3B-6bit"
-base_url = "http://127.0.0.1:8847/v1"
 family = "qwen3"
 # Tokens per screenshot, by kind, at any viewport: each screenshot is drawn at the largest size
 # whose cost fits its kind's value. Activity-screenshots are cheap on purpose: the model pulls any

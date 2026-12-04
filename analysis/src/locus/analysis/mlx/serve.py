@@ -1,7 +1,7 @@
 """Thin locus layer over the upstream mlx-vlm server.
 
 Upstream (mlx_vlm.server) owns generation: continuous batching, structured output, thinking budget.
-This module boots it behind the operational guarantees a resident model demands — memory limits from the sysctl (main), one model and the routes its clients use and nothing else (ServedOnlyMiddleware), admission (AdmissionMiddleware: one request resident at a time, first come first served but for a held conversation's reserved next turn; the line waits and nothing is refused; the slot frees only once upstream's GPU loop has dropped the request, install_gpu_tracking), a leased conversation's cache held between its turns (held_turns.py), the liveness guard (serve_guarded), a startup that ends only once the model has loaded (LoadedAtStartupMiddleware), memory telemetry (TelemetryMiddleware), the rendered-prompt record (install_prompt_recording), a lock over upstream's caller-thread preprocessing (install_preprocess_serializer), the embed step timed, its pixel arrays released and upstream's whole-set feature cache kept out of it (install_embed_step), the presence penalty over the generated tokens (presence_penalty.py), every turn of a conversation reaching the chat template as it was sent, never compacted (chat_turns.py), a near-miss tool call read and an unreadable one left as the turn's text (tool_calls.py), and the served family's own patches (Qwen's per-image vision encode and fused attention; Gemma 4's in gemma4.py and shared_kv_attention.py). Every upstream-keyed patch verifies the source it stands in for at boot and refuses to serve on drift (patching.py).
+This module runs it behind the operational guarantees a resident model demands — one server to a user account, its deployment's, up until it is stopped (lifecycle.py), memory limits from the sysctl (main), the requests Locus's own clients make and nothing else, each on the settings it carries (ServedOnlyMiddleware), admission (AdmissionMiddleware: one request resident at a time, first come first served but for a held conversation's reserved next turn; the line waits and nothing is refused; the slot frees only once the last of the request's work has ended, upstream's included, install_gpu_tracking), one model loaded at a time, the one the request being served names (LoadedModel), a leased conversation's cache held between its turns (held_turns.py), memory telemetry (TelemetryMiddleware), the rendered-prompt record (install_prompt_recording), a lock over upstream's caller-thread preprocessing (install_preprocess_serializer), the embed step timed, its pixel arrays released and upstream's whole-set feature cache kept out of it (install_embed_step), the presence penalty over the generated tokens (presence_penalty.py), every turn of a conversation reaching the chat template as it was sent, never compacted (chat_turns.py), a near-miss tool call read and an unreadable one left as the turn's text (tool_calls.py), and each supported family's own patches (Qwen's per-image vision encode and fused attention; Gemma 4's in gemma4.py and shared_kv_attention.py). Every upstream-keyed patch verifies the source it stands in for, at boot or before the load that needs it, and refuses to serve on drift (patching.py).
 What each is for is said beside its code.
 
 Known upstream gaps, version-keyed — re-validate on every mlx-vlm upgrade:
@@ -10,7 +10,7 @@ Known upstream gaps, version-keyed — re-validate on every mlx-vlm upgrade:
   Patched here: presence_penalty.install_presence_penalty penalizes every generated token and none of the prompt.
 - the chat template reads a tool message's images and the request's template options, but upstream drops the first before the template and gives a request no way to pass the second (chat_template_kwargs).
   Patched here: chat_turns.install_chat_turns carries both to the template.
-- a request's images encode in one batch, so the vision-encode transient scales with the request's total pixels and no token-denominated guard bounds it — a large enough image batch aborts the server even when it fits the token context (MAX_KV_SIZE counts expanded vision tokens, so its guard doesn't close this). And the vision feature cache keys a request's whole image set, so a conversation's next turn, which sends the same images and a few more, encodes all of them again.
+- a request's images encode in one batch, so the vision-encode transient scales with the request's total pixels and no token-denominated guard bounds it — a large enough image batch runs out of memory even when it fits the token context (MAX_KV_SIZE counts expanded vision tokens, so its guard doesn't close this). And the vision feature cache keys a request's whole image set, so a conversation's next turn, which sends the same images and a few more, encodes all of them again.
   Patched here: image_features.install_image_features encodes each of Qwen's images alone and keeps what it encodes, up to one context of image tokens, so an image the server has already encoded is not encoded again, the same output to float rounding on the pinned upstream; install_embed_step keeps upstream's cache out of the step.
 - every request's cache is built from nothing, so a conversation's later turn prefills the whole conversation again; upstream's prefix cache keeps whole-prompt copies for a cache of sliding-window or recurrent layers, and restores a prefix only when what follows it is text, which a pull turn's is not.
   Patched here: held_turns.install_held_turns holds one leased conversation's cache between its turns, so a later turn prefills what it adds, and admission reserves the GPU for that conversation's next turn for as long as its prefills took, never longer than a prefill may run.
@@ -18,40 +18,48 @@ Known upstream gaps, version-keyed — re-validate on every mlx-vlm upgrade:
   Patched here: fused_attention.install_fused_attention has Qwen's attention ask mlx for its fused kernel, which never holds the table.
 - the GPU loop keeps a request's pixel arrays referenced after encoding them, through the request's prefill and decode and until the next request arrives (over 1 GiB for 47k image tokens), and its prefill time starts after the step that builds the prompt's embeddings and encodes its images, whose time it reports nowhere.
   Patched here: install_embed_step times that step for the request's serve-log line and a streamed response's timings, with how many of its images it encoded, and drops the pixel arrays from the request's inputs once they are encoded.
-- a caller that disconnects ends its HTTP response at once, while the GPU loop drops the request only at its next step, or never hears the cancel and runs it to its last token.
-  Patched here: install_gpu_tracking counts the requests the loop holds, and admission frees its slot only once that count is zero.
+- a caller that disconnects ends its HTTP response at once, while the GPU loop drops the request only at its next step, or never hears the cancel and runs it to its last token, and a worker thread started for the request can begin its part only then.
+  Patched here: install_gpu_tracking counts the request's work, refusing what starts once the request is over, and admission frees its slot only once that count is zero.
+- an error the GPU loop does not catch ends its thread and nothing else, and everything waiting on it, a load included, waits forever.
+  Patched here: install_gpu_tracking ends the server.
 - the chat-completions handler compacts a conversation unless the request sends `context_management: []`: it re-renders and preprocesses the request to count it, clamps max_tokens to the context left, and past the context limit replaces the conversation's head with a model-written summary where it would otherwise refuse the request.
   Patched here: chat_turns.install_chat_turns has the handler never compact, and refuses a request that asks it to.
 - Gemma 4: an image prompt prefills unchunked, with prompt × prompt masks and the image overlay on every layer and past the sliding window; a prompt's last chunk is whatever is left, and a full-attention layer (head size 512) materializes the whole score table of a chunk under 1,024 tokens (on GPUs with neural accelerators, under 2,017 at 16 query heads, more at fewer), 8 GiB at 16 query heads and a full context; a request's images encode as one graph, all of them again on a conversation's next turn; every image is resized to fill the processor config's 280-token budget; the checkpoint's chat template is stale, and Google's canonical one renders a tool reply's text and then all of its images; and the reasoning split tries the single-token thinking markers the thinking budget needs ahead of its own pair for the whole channel header, so every returned thought begins with the header's `thought`.
   Patched here: gemma4.py, whose docstring says what each patch does.
 - Gemma 4's full-attention layers (head size 512, and in every size but E4B eight query heads to a KV head) decode through mlx's two-pass single-query kernel, where each query head's thread group loads its KV head's keys and values from device memory itself, eight loads of the same bytes, which grow with the keys, so the longer the context, the more of each decode step they take.
-  Patched here: shared_kv_attention.install_shared_kv_attention reads those steps through mlx's own computation with each KV head's rows loaded once, the same output bit for bit, checked against mlx's call at boot; where the check finds a difference the server serves through mlx's kernel and its boot log says so.
+  Patched here: shared_kv_attention.install_shared_kv_attention reads those steps through mlx's own computation with each KV head's rows loaded once, the same output bit for bit, checked against mlx's call before each Gemma 4 load; where the check finds a difference the server serves through mlx's kernel and its log says so.
 - a request can opt into a resumable stream (`resumable`, `continuation`, `continue_final_message`), whose generation answers a session object instead of the request's own queue and can stay suspended in the GPU loop, its cache resident, after the response ends; and into messages the handler adds around the conversation (`transient_context`, `tool_result_context`), which the count (count.py) does not render; and into running the model across distributed workers (`distributed`), which upstream answers with a 503 only once the request has waited its turn.
   Refused here: ServedOnlyMiddleware answers a request that sets any of the six with a 400.
 - a turn carrying a tool-call region whose calls the parser cannot read fails the whole response.
   Patched here: tool_calls.install_tool_calls reads a call one known repair away from readable, and leaves any other unreadable call's turn as its text.
-- the startup loads the model in a task it does not wait for, so the port answers before the model is loaded, and a load that fails is logged while the server stays up serving nothing.
-  Patched here: LoadedAtStartupMiddleware ends the startup only once the load has, and fails it, ending the process, when the load fails.
+- a request naming another model makes the handler itself swap to it, and what that leaves behind is the last model's: it goes on without a GPU thread that has not ended in 10 seconds, which still holds the last model's weights, the structured-output tokenizer is cached by its Python id, which a later model's tokenizer can have reused, and the settings and patches stay the last model's.
+  Done here instead: LoadedModel swaps before the request reaches the handler, loading only once the last model's memory is back and everything kept for it is cleared.
 - with a draft model loaded (speculative decoding), a request's logits processors reach only its first generated token, so the presence penalty is dropped without an error, and structured output is refused. The server configures no draft model.
-
-Usage: locus-mlx-serve <card name>   (an openai-compatible card in config/cards/)
 """
 
+import ctypes
+import functools
+import gc
+import hashlib
 import json
 import logging
 import os
-import socket
+import re
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
 
 from locus.evidence.refusal import Refused
 
-from . import require_extra
+from . import lifecycle, paths, require_extra
 from .held_turns import LEASE_HEADER, RELEASE_ROUTE
-from .paths import PIDFILE
+from .image_features import KeptFeatures
 
 # The bundled server's own settings, the same for every model it serves.
 SERVER_ENV = {
@@ -67,74 +75,103 @@ SERVER_ENV = {
     # whole-prompt copies come to roughly three of the prompt's KV where an uncached server
     # holds one.
     "APC_ENABLED": "0",
-    # Upstream's default prefill chunk, stated so it holds; a Gemma 4 boot raises it where the
+    # Upstream's default prefill chunk, stated so it holds; a Gemma 4 load raises it where the
     # model's query heads need a longer chunk to keep its scores out of memory (gemma4.prefill_step).
     "PREFILL_STEP_SIZE": "2048",
 }
 
 
-# The card owns which repo the server loads (`model`), the context it holds (`context_tokens` → MAX_KV_SIZE), the endpoint analysis dials (`base_url` → bind host/port), and the model's thinking markers when they aren't upstream's (`thinking_markers`); the server derives them all at boot, reading the card only through cards.local_card as analysis does, so what it serves, guards, and where it listens cannot drift from what analysis requests and prices.
-def serving_env(name: str) -> dict[str, str]:
-    """The environment the bundled server serves the card `name` under, over what it inherits: the server's own settings (SERVER_ENV), the card's context as MAX_KV_SIZE, and the card's thinking markers when it declares them. The boot applies it to the server; the count (count.py) runs upstream under it, so both read the same settings."""
-    from locus.analysis.model.cards import local_card
+THINKING_MARKERS = ("MLX_VLM_THINKING_START_TOKEN", "MLX_VLM_THINKING_END_TOKEN")
 
-    card = local_card(name)
+
+# The card owns which repo the server loads (`model`), its family, the context it holds (`context_tokens` → MAX_KV_SIZE), and the model's thinking markers when they aren't upstream's (`thinking_markers`). The server reads no card: each chat request carries what its own card says (carried), and is served on exactly that, whatever happens to a card in between. What counts the request and what serves it are its client's runtime and the server's, which are the same or the request is refused (runtime).
+def serving_env(card) -> dict[str, str]:
+    """The environment the bundled server serves `card` (a cards.LocalCard) under, over what it inherits: the server's own settings (SERVER_ENV), the card's context as MAX_KV_SIZE, and the card's thinking markers when it declares them. The server loads the model under it, and the count (count.py) runs upstream under it, so both read the same settings."""
     env = {**SERVER_ENV, "MAX_KV_SIZE": str(card.context_tokens)}
     if card.thinking_markers is not None:
-        start, end = card.thinking_markers
-        env["MLX_VLM_THINKING_START_TOKEN"] = start
-        env["MLX_VLM_THINKING_END_TOKEN"] = end
+        env.update(zip(THINKING_MARKERS, card.thinking_markers, strict=True))
     return env
 
 
-def undeclared_count_env(slug: str) -> list[str]:
-    """The count-affecting variables (count.COUNT_ENV) this process inherits that the card `slug`'s serving env does not set. The count prices with the serving env's values alone, so a value only the server's shell held would make every price silently wrong."""
-    from .count import COUNT_ENV
-
-    declared = serving_env(slug)
-    return sorted(key for key in COUNT_ENV if key in os.environ and key not in declared)
+def settings(card) -> dict:
+    """Everything but its name that `card`'s model is loaded on: its family and its serving env."""
+    return {"family": card.family, "env": serving_env(card)}
 
 
-def bind_for(name: str) -> tuple[str, int]:
-    """The host and port the server binds for a card: its base_url's, the same endpoint analysis dials (LocalCard.bind)."""
-    from locus.analysis.model.cards import local_card
+# The headers every chat request carries its settings, and its client's runtime, in.
+SETTINGS_HEADER = "x-locus-settings"
+RUNTIME_HEADER = "x-locus-runtime"
 
-    return local_card(name).bind
+# What a request refused for its runtime is told to do.
+RESTART = "stop it (analysis/scripts/stop-server.sh), and the next run starts one on the deployment as it is now"
 
 
-def print_bind() -> None:
-    """Print `host port` for the card named in argv, for start-server.sh; a refusal exits with its message."""
+def carried(card) -> dict[str, str]:
+    """The headers a chat request for `card`'s model is sent with."""
+    return {
+        SETTINGS_HEADER: json.dumps(settings(card)),
+        RUNTIME_HEADER: loaded_runtime(),
+    }
+
+
+@functools.cache
+def loaded_runtime() -> str:
+    """This process's runtime as the disk held it when the process first sent a request (runtime), kept for the process's life: an update on disk after that does not change the code it has loaded, so a process running across an update and a restart of the server is not taken for one the new server serves."""
+    return runtime()
+
+
+def runtime() -> str:
+    """What a request is counted and served by, read from this process's disk: Python's version, every package installed in its environment, with its version, Locus's own source, and the Hugging Face cache models are read from. A request is counted by its client and served by its deployment's server, which goes on importing as it serves (each model's code at its first load, among much else), so once the deployment changes under a running server (an update, a package installed), the client and the server would count and serve a request differently, and the server refuses it instead (ServedOnlyMiddleware, AdmissionMiddleware)."""
+    import locus
+    from huggingface_hub import constants
+
+    digest = hashlib.sha256(f"{sys.version}\n{constants.HF_HUB_CACHE}\n".encode())
+    packages = Path(sysconfig.get_path("purelib"))
+    for info in sorted(packages.glob("*.dist-info")):
+        digest.update(f"{info.name}\n".encode())
+    sources = [
+        (str(source.relative_to(root)), source)
+        for root in map(Path, locus.__path__)
+        for source in root.rglob("*.py")
+    ]
+    for name, source in sorted(sources):
+        digest.update(f"{name}\n".encode())
+        digest.update(source.read_bytes())
+    return digest.hexdigest()
+
+
+def carried_settings(scope) -> dict | None:
+    """The settings a chat request carries, or None when they are not settings this server serves under: a family it patches, and its own SERVER_ENV with a context and, at most, the thinking markers. A client whose SERVER_ENV differs counts its requests under settings this server's patches are not for, and nothing else in the process's environment is a request's to set."""
     try:
-        host, port = bind_for(sys.argv[1])
-    except Refused as refusal:
-        raise SystemExit(str(refusal)) from None
-    print(host, port)
-
-
-def sole_bind() -> tuple[str, int]:
-    """The host and port every openai-compatible card names (the roster holds them to one).
-
-    Probe tools and readiness checks use this when no card is in hand: one resident model means one bind, and the card is still the owner of the number.
-    """
-    from locus.analysis.model.cards import LocalCard, cards_of
-
-    local = cards_of(LocalCard)
-    if not local:
-        raise Refused(
-            "no openai-compatible card is declared in config/cards/, so there is no "
-            "local server address to reach — add one"
-        )
-    return bind_for(local[0])
+        sent = json.loads(dict(scope["headers"]).get(SETTINGS_HEADER.encode(), b""))
+        family, env = sent["family"], sent["env"]
+        cards = {
+            name: str(env[name])
+            for name in ("MAX_KV_SIZE", *THINKING_MARKERS)
+            if name in env
+        }
+    except (ValueError, TypeError, KeyError):
+        return None
+    if (
+        family not in list(FAMILY_PATCHES)
+        or sent != {"family": family, "env": {**SERVER_ENV, **cards}}
+        or not re.fullmatch("[1-9][0-9]{0,8}", cards.get("MAX_KV_SIZE", ""))
+        or not all(value.isprintable() for value in cards.values())
+    ):
+        return None
+    return sent
 
 
 # The routes this server answers, each at the paths upstream serves it on: chat completions, which
 # reaches upstream's GPU generator (runtime.response_generator.generate) and so passes admission
-# and is what the memory telemetry brackets, the two reads a client of it makes — the model
-# list and /health — and the release of a held conversation's lease (AdmissionMiddleware), which
-# is this server's own. Every other route is refused (ServedOnlyMiddleware).
+# and is what the memory telemetry brackets, /health, and the release of a held conversation's
+# lease (AdmissionMiddleware), which is this server's own. Every other route is refused
+# (ServedOnlyMiddleware).
 GENERATING_ROUTES = frozenset({"/v1/chat/completions", "/chat/completions"})
-MODEL_LIST_ROUTES = frozenset({"/v1/models", "/models"})
-SERVED_ROUTES = GENERATING_ROUTES | MODEL_LIST_ROUTES | {"/health", RELEASE_ROUTE}
+SERVED_ROUTES = GENERATING_ROUTES | {"/health", RELEASE_ROUTE}
+
+# Where a chat request's scope carries the model it names and that model's settings.
+MODEL = "locus.model"
 
 # The chat-request fields that opt into upstream behavior this server refuses, each with why.
 # A false, empty or null value changes nothing upstream, so the refusal passes it.
@@ -148,7 +185,7 @@ _ADDED_CONTEXT = (
 )
 _DISTRIBUTED = (
     "it runs the model across distributed workers, which this server does not configure: it "
-    "serves its one model on this machine"
+    "serves its models on this machine"
 )
 REFUSED_FIELDS = {
     "resumable": _RESUMABLE,
@@ -184,66 +221,19 @@ def install_log_handler() -> None:
     logging.root.setLevel(logging.INFO)
 
 
-def serve_guarded(app, port: int, host: str = "127.0.0.1") -> None:
-    """Refuse to boot while another server process is alive (refuse_if_resident), then launch uvicorn. Host and port are the card's (LocalCard.bind); this function only enforces liveness and launches."""
-    refuse_if_resident(port, host)
-    PIDFILE.parent.mkdir(parents=True, exist_ok=True)
-    PIDFILE.write_text(str(os.getpid()))
+def roll_own_log() -> None:
+    """Roll the serve log once the server has filled it, or go over to the new one when the last was full as this server started (lifecycle.claim). Everything the server says goes to the file its starter opened (lifecycle._start), some of it past Python's streams, so the new file takes over the process's descriptors. A roll that fails is said in the log and tried again after the next request, whose answer does not depend on it."""
+    if os.fstat(2).st_size < paths.LOG_MAX_BYTES:
+        return
     try:
-        import uvicorn
-
-        uvicorn.run(app, host=host, port=port)
-    finally:
-        if PIDFILE.exists() and PIDFILE.read_text().strip() == str(os.getpid()):
-            PIDFILE.unlink()
-
-
-def refuse_if_resident(port: int, host: str = "127.0.0.1") -> None:
-    """Exit when another server process is alive or a foreign process holds the port.
-
-    Liveness is the pidfile plus signal 0, not the port: uvicorn's graceful shutdown closes the listening sockets and only then waits for in-flight connections (Server.shutdown in uvicorn/server.py — https://github.com/encode/uvicorn — "Stop accepting new connections" via server.close(), then _wait_tasks_to_complete), so the port reads free while a prior server still holds tens of GiB wired. Two resident model instances on one machine is the state it does not recover from. The pidfile is the user account's (paths.py), so it catches a server this account runs; the port check catches any other process holding the port, a server another account runs on the same port included. The boot runs this before its first GPU work too, so a boot that will be refused allocates nothing beside the resident server.
-    """
-    if PIDFILE.exists():
-        prior = int(PIDFILE.read_text().strip())
-        alive = (
-            "Another MLX server (pid {pid}) is {state} — its in-flight generation can "
-            "outlive its listening socket, so the port being free proves nothing. One "
-            "resident model per user account. Stop it with scripts/stop-server.sh (SIGTERM, "
-            "bounded wait, SIGKILL, verified by process death), then boot."
-        )
-        try:
-            os.kill(prior, 0)
-        except ProcessLookupError:
-            print(f"Removing stale pidfile for dead pid {prior}.", flush=True)
-            PIDFILE.unlink()
-        except PermissionError:
-            # EPERM is not "no such process": it is the kernel confirming the process exists and
-            # refusing us the signal — what a server booted under sudo looks like to a later
-            # unprivileged boot. Reading it as death would remove the pidfile and boot a second
-            # resident model.
-            print(
-                alive.format(
-                    pid=prior,
-                    state="alive and owned by another user (the kernel refused us the signal)",
-                ),
-                flush=True,
-            )
-            sys.exit(1)
-        else:
-            print(alive.format(pid=prior, state="still alive"), flush=True)
-            sys.exit(1)
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    in_use = sock.connect_ex((host, port)) == 0
-    sock.close()
-    if in_use:
-        print(
-            f"{host}:{port} is held by a non-locus process (no live pidfile). "
-            f"All MLX servers share the card's endpoint by design to eliminate "
-            f"resource contention.",
-            flush=True,
-        )
-        sys.exit(1)
+        paths.roll_if_full(paths.serve_log())
+        new = os.open(paths.serve_log(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    except OSError:
+        logger.exception("the serve log did not roll")
+        return
+    os.dup2(new, 1)
+    os.dup2(new, 2)
+    os.close(new)
 
 
 def install_heif_decode() -> None:
@@ -304,54 +294,47 @@ async def _send_json(send, status: int, payload, headers=()) -> None:
 
 
 class ServedOnlyMiddleware:
-    """The server answers only for the model it booted, and only on the routes a client of that model uses (SERVED_ROUTES).
+    """The server answers only the requests Locus's own clients make: each chat request carries its settings (carried), and only the routes those clients use are served (SERVED_ROUTES).
 
-    Upstream is a multi-model server. A chat request naming another model makes it unload the resident weights and load that one in their place — fetching it from the Hub when it is not on disk — and one carrying an adapter path loads the adapter onto them, so what answers is no longer what the card prices and guards; the routes for other model kinds (embeddings, reranking, audio, image) load theirs beside the resident weights. Its other routes — other protocols, settings, cache and offload control, unload — have no caller here. A chat request can also set fields that opt into upstream behavior admission and the count do not cover (REFUSED_FIELDS, each with why). So every route outside SERVED_ROUTES is refused, websockets included, and a chat request naming another model, carrying an adapter path or setting a refused field is refused before it waits in line for admission; each refusal names what is served. The model list lists the served model alone, since upstream's also lists every model it finds on disk. The allowlist is the whole rule, so a route a later upstream adds is refused with nothing to update.
+    Upstream serves whatever model a chat request names, on its own settings, fetching it from the Hub when it is not on disk. One carrying an adapter path loads the adapter onto the model, so what answers is no longer what the card prices and guards; the routes for other model kinds (embeddings, reranking, audio, image) load theirs beside the resident weights. Its other routes — other protocols, settings, cache and offload control, unload, the list of every model on disk — have no caller here. A chat request can also set fields that opt into upstream behavior admission and the count do not cover (REFUSED_FIELDS, each with why). So every route outside SERVED_ROUTES is refused, websockets included, and a chat request that does not carry its settings and its runtime, carries an adapter path or sets a refused field is refused before it waits in line for admission. The allowlist is the whole rule, so a route a later upstream adds is refused with nothing to update.
 
-    A chat request's body is read whole to check it, then handed on as one message. A body that is not a JSON object passes through to upstream, whose own validation answers it."""
+    A chat request counted on another runtime than the server started on (runtime, loaded_runtime) is refused before anything else is checked, and told to restart the server: its settings can differ from the ones this server serves under for that reason alone, and a refusal of them would point away from the restart.
 
-    def __init__(self, asgi_app, served: str):
+    A chat request's body is read whole to check it, then handed on as one message, with the model it names and the settings it carries in its scope, where admission finds what to load (MODEL). A body that is not a JSON object passes through to upstream, whose own validation answers it."""
+
+    def __init__(self, asgi_app, started_on=None):
         self.asgi_app = asgi_app
-        self.served = served
-
-    def _what_is_served(self) -> str:
-        return f"this server serves only {self.served}, at /v1/chat/completions, with /v1/models, /health and {RELEASE_ROUTE} beside it"
+        # The server's runtime as it started, or None to serve a request counted on any.
+        self.started_on = started_on
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
             return await self.asgi_app(scope, receive, send)
         if scope["type"] != "http" or route(scope) not in SERVED_ROUTES:
-            refusal = f"{self._what_is_served()}; {scope.get('path', '')} is not served"
+            refusal = (
+                f"this server serves /v1/chat/completions, with /health and "
+                f"{RELEASE_ROUTE} beside it; {scope.get('path', '')} is not served"
+            )
             if scope["type"] == "websocket":
                 return await send(
                     {"type": "websocket.close", "code": 1008, "reason": refusal}
                 )
             return await _send_json(send, 404, {"detail": refusal})
-        if route(scope) in MODEL_LIST_ROUTES:
-            return await self._models(scope, receive, send)
-        if generating(scope):
-            return await self._chat(scope, receive, send)
-        return await self.asgi_app(scope, receive, send)
-
-    async def _models(self, scope, receive, send):
-        start, body = await _buffered_response(self.asgi_app, scope, receive)
-        try:
-            listing = json.loads(body)
-        except ValueError:
-            listing = None
-        if not (isinstance(listing, dict) and isinstance(listing.get("data"), list)):
-            await send(start)
-            return await send({"type": "http.response.body", "body": body})
-        listing["data"] = [
-            m
-            for m in listing["data"]
-            if isinstance(m, dict) and m.get("id") == self.served
-        ]
-        await _send_json(
-            send, start.get("status", 200), listing, start.get("headers", [])
-        )
-
-    async def _chat(self, scope, receive, send):
+        if not generating(scope):
+            return await self.asgi_app(scope, receive, send)
+        sent = dict(scope["headers"]).get(RUNTIME_HEADER.encode(), b"").decode()
+        if self.started_on is not None and sent and sent != self.started_on:
+            return await _send_json(
+                send,
+                409,
+                {
+                    "detail": (
+                        f"the request was counted on another Python, other packages, "
+                        f"Locus code or Hugging Face cache than this server started on: "
+                        f"{RESTART}"
+                    )
+                },
+            )
         chunks = []
         while True:
             message = await receive()
@@ -366,33 +349,36 @@ class ServedOnlyMiddleware:
         except ValueError:
             request = None
         if isinstance(request, dict):
-            model = request.get("model")
-            if model != self.served:
-                return await _send_json(
-                    send,
-                    400,
-                    {
-                        "detail": f"{self._what_is_served()}; the request names model {model!r}"
-                    },
+            model, settings = request.get("model"), carried_settings(scope)
+            refusal = None
+            if not isinstance(model, str) or not model:
+                refusal = f"it names model {model!r}"
+            elif settings is None:
+                refusal = (
+                    f"it carries no settings this server serves under (the "
+                    f"{SETTINGS_HEADER} header of Locus's own clients; `uv run "
+                    f"locus-mlx-chat` puts one prompt to a model)"
                 )
-            adapter = request.get("adapter_path")
-            if adapter is not None:
-                return await _send_json(
-                    send,
-                    400,
-                    {
-                        "detail": f"{self._what_is_served()}, with no adapter; the request carries adapter_path {adapter!r}"
-                    },
+            elif self.started_on is not None and not sent:
+                refusal = (
+                    f"it carries no runtime (the {RUNTIME_HEADER} header of Locus's own "
+                    f"clients)"
                 )
-            for field, why in REFUSED_FIELDS.items():
-                if request.get(field):
-                    return await _send_json(
-                        send,
-                        400,
-                        {
-                            "detail": f"{self._what_is_served()}; the request sets {field}, which is refused: {why}"
-                        },
-                    )
+            elif request.get("adapter_path") is not None:
+                refusal = (
+                    f"it carries adapter_path {request['adapter_path']!r}, and models "
+                    f"are served with no adapter"
+                )
+            else:
+                for field, why in REFUSED_FIELDS.items():
+                    if request.get(field):
+                        refusal = f"it sets {field}, which is refused: {why}"
+                        break
+            if refusal is not None:
+                return await _send_json(
+                    send, 400, {"detail": f"the request is refused: {refusal}"}
+                )
+            scope = {**scope, MODEL: (model, settings)}
         del request
         delivered = False
 
@@ -406,20 +392,161 @@ class ServedOnlyMiddleware:
         return await self.asgi_app(scope, replay, send)
 
 
+def footprint() -> int:
+    """The bytes macOS charges this process, Metal's buffers and compressed memory included: unlike mlx's own counts, it falls only as the OS takes freed memory back."""
+    # rusage_info_v0: a 16-byte uuid, then 64-bit fields, the eighth of them phys_footprint.
+    usage = (ctypes.c_uint64 * 12)()
+    if ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 0, usage) != 0:
+        raise OSError("macOS did not say what this process's memory footprint is")
+    return usage[9]
+
+
+# How far the process's footprint may be from where an unload should leave it: more than the rest
+# of the process changes by while a model unloads, and less than would matter beside the next one.
+FOOTPRINT_SLACK_BYTES = 2**30
+
+# How long an unload may take to give the memory back: many times what the OS takes, so one that
+# runs out means something still holds the model, and no longer, since the line waits for it.
+UNLOAD_S = 30
+
+EXPECTED_SWAP_SHA256 = {
+    "app._unload_model_cache_group": "df44fe51a28b694745e26bf5baaf3734fb7d753c2233a102ecb5fcc4db7eb3b3",
+    "app.get_cached_model": "0f017321c472a666ff886cfa12174c9d1ac19d07d04f267829b52fe0d784cef7",
+    "app._get_cached_model": "b11eb4fb7b6a335201da727ff5d62c750772ac905476f95e9568f996692589fc",
+    "ResponseGenerator.stop_and_join": "234d81ace4df4bf1f0ca96753de7f9f4cfb40c181359f4b3ddc5362573228860",
+    "ResponseGenerator._run": "346e3ae496a663db5f9d4af37e616e6fa6f9fa5e4b35923cf5c9142060294a6d",
+    "structured.build_json_schema_logits_processor": "9cc3977edbd1eb4057d3ad73458ded4766e9464f84d8127f30c8ec3d9c4c479d",
+}
+
+
+class LoadedModel:
+    """The one model in memory, and the swap to another.
+
+    The request holding the slot has its model loaded before it goes on (AdmissionMiddleware). The slot frees only once the last of its request's work has ended (Admission), so nothing is using the model a swap unloads. This process never has two models in memory at once: upstream's unload can return while its GPU thread still holds the weights, and the OS takes freed memory back a moment after mlx lets go of it, so the next model loads only once this process's footprint has fallen by what mlx held, or, after a load that failed, is back where it was before that load. Memory that does not come back fails the request, and every later one, until it does.
+
+    A swap leaves nothing of the last model for the next to use. What this server keeps between requests goes: the held conversation, the kept image features, the settings of the last model's card. So does upstream's one cache that outlives a model and could reach another: the tokenizers it builds structured output on, kept by the Python id of the model's own tokenizer, which a later one can be given, and would then be handed the earlier model's vocabulary with no error. Each family's patches are to that family's modules, or pass other models' calls through, so they are all installed at boot and stay (FAMILY_PATCHES)."""
+
+    def __init__(self, kept: KeptFeatures):
+        self.kept = kept
+        self.loaded: tuple[str, dict] | None = None
+        # What the process's footprint must fall to, give or take the slack, before another load.
+        self._empty: int | None = None
+
+    @staticmethod
+    def verify_upstream() -> None:
+        """Refuse the boot unless the upstream functions a swap rests on are the pinned source (patching.py)."""
+        import importlib
+
+        from mlx_vlm import structured
+        from mlx_vlm.server.generation import ResponseGenerator
+
+        from .patching import expect_source
+
+        upstream = importlib.import_module("mlx_vlm.server.app")
+        for name, sha in EXPECTED_SWAP_SHA256.items():
+            owner, _, function = name.partition(".")
+            holds = {
+                "app": upstream,
+                "ResponseGenerator": ResponseGenerator,
+                "structured": structured,
+            }[owner]
+            expect_source(
+                "model swap",
+                name,
+                getattr(holds, function),
+                sha,
+                "A swap rests on the unload ending the GPU thread, which lets go of the "
+                "model as it ends, and dropping everything else upstream keeps for it; on "
+                "the load keying what it loads by the model, its adapter and the runtime "
+                "config, so that the chat handler finds it there; and on the structured-"
+                "output tokenizers, kept in _llg_tokenizer_cache, being the one thing kept "
+                "past an unload that the next model could be handed — re-verify them "
+                "against the installed version, then re-pin "
+                "(analysis/src/locus/analysis/mlx/serve.py).",
+            )
+
+    def load(self, model: str, settings: dict) -> None:
+        """Have `model` loaded on `settings`, swapping when anything else is, or raise Refused with why it is not. Run off the event loop, by the request holding the slot."""
+        import importlib
+
+        import mlx.core as mx
+        from mlx_vlm import structured
+
+        from . import count, held_turns
+
+        upstream = importlib.import_module("mlx_vlm.server.app")
+        if self.loaded == (model, settings):
+            return
+        if self.loaded is not None:
+            held = mx.get_active_memory() + mx.get_cache_memory()
+            self._empty = footprint() - held
+            self.loaded = None
+        upstream._unload_model_cache_group("text_generation")
+        count.set_serving_env(settings["env"])
+        held_turns.reset(min_suffix=0)
+        self.kept.reset(int(settings["env"]["MAX_KV_SIZE"]))
+        structured._llg_tokenizer_cache.clear()
+        self._wait_until_empty()
+        self._empty = footprint()
+        began = time.monotonic()
+        try:
+            if settings["family"] == "gemma4":
+                prepare_gemma4(model, settings)
+            upstream.get_cached_model(model, None, model_kind="text_generation")
+        except Exception as failed:  # noqa: BLE001
+            # Only its words are kept: its traceback's frames hold whatever had loaded.
+            why = (
+                getattr(failed, "detail", None) or f"{type(failed).__name__}: {failed}"
+            )
+        else:
+            self.loaded = (model, settings)
+            logger.info(f"{model} loaded in {time.monotonic() - began:.1f}s")
+            return
+        raise Refused(f"{model} did not load: {why}")
+
+    def _wait_until_empty(self) -> None:
+        import mlx.core as mx
+
+        deadline = time.monotonic() + UNLOAD_S
+        while True:
+            gc.collect()
+            mx.clear_cache()
+            if self._empty is None:
+                return
+            over = footprint() - self._empty
+            if over <= FOOTPRINT_SLACK_BYTES:
+                return
+            if time.monotonic() > deadline:
+                raise Refused(
+                    f"the last model's memory has not all come back: {over / 2**30:.1f} "
+                    f"GiB of it is still held {UNLOAD_S}s after its unload, and loading "
+                    f"another beside it could leave the machine unrecoverable. Stop the "
+                    f"server (analysis/scripts/stop-server.sh); the next run starts another"
+                )
+            time.sleep(0.1)
+
+
+# The place in line (Admission.join) of the request whose context this is: asyncio.to_thread runs
+# each of a request's threads in a copy of its context.
+PLACE: ContextVar = ContextVar("locus_place", default=None)
+
+
 class Admission:
-    """What admission holds: the request being served, the line behind it, and the lease the GPU is reserved for, for /health — and how many requests upstream's GPU loop still holds, which is what the slot waits out before it frees.
+    """What admission holds: the request being served, the line behind it, and the lease the GPU is reserved for, for /health — and how much of the request's work is still going on off the event loop, which is what the slot waits out before it frees.
 
-    A request's HTTP response can end while the GPU loop is still working on it: a caller that disconnects mid-prefill ends its response at once, and the loop drops the request only at its next step (or, if upstream never hears the cancel, at its last token). The GPU count is fed from upstream's own generation path (install_gpu_tracking): a request is counted from the moment upstream starts preparing it for the GPU until the loop sends it its terminal message — None, or the exception it failed with — which the loop sends only once it has removed the request from its batch.
+    A request can be over, its caller gone or its task cancelled, while work of its own goes on: the GPU loop drops an abandoned request only at its next step (or, if upstream never hears the cancel, at its last token), and a thread started for it runs to its end, or starts only then. So each piece of work that uses or changes the loaded model asks to start and says when it has ended (start_work, end_work): the model's load, upstream's own lookup of it, which would load another in its place, and the generation, until the GPU loop has let go of it (install_gpu_tracking). Once its request is over, work that has not started is refused, and the slot frees as the last that has ends. Both are decided under one lock, and neither waits on the request's task, so however it ends, nothing of one request's runs during another's.
 
-    The line is first come, first served, with one exception: after a request of a lease whose response reached its end and which left the server holding its conversation (held_turns.py), the slot is reserved for that lease's next request for as long as the held conversation's prefills took (held_turns.Held.seconds), and only that lease's requests are admitted until the reservation lapses or the lease is released. The line's methods run on the event loop alone."""
+    The line is first come, first served, with one exception: after a request of a lease whose response reached its end and which left the server holding its conversation (held_turns.py), the slot is reserved for that lease's next request for as long as the held conversation's prefills took (held_turns.Held.seconds), and only that lease's requests are admitted until the reservation lapses or the lease is released. Everything but start_work and end_work runs on the event loop alone."""
 
     def __init__(self):
         from collections import deque
 
-        self.running = 0
-        self._in_gpu = 0
         self._lock = threading.Lock()
-        self._wakers: list = []
+        # The place of the request that holds the slot, while it can still start work.
+        self._holder = None
+        self._working = 0
+        # What frees the slot, and the loop to run it on, once no work is left.
+        self._free: tuple | None = None
         self._line: deque = deque()
         self._serving = False
         self._reserved: tuple[str, float] | None = None
@@ -437,7 +564,7 @@ class Admission:
     def state(self) -> dict:
         from .held_turns import summary
 
-        state = {"running": self.running, "waiting": self.waiting}
+        state = {"running": int(self._serving), "waiting": self.waiting}
         if self._reserved is not None:
             lease, deadline = self._reserved
             left = deadline - time.monotonic()
@@ -457,16 +584,24 @@ class Admission:
         self._admit()
         return future
 
-    def withdraw(self, future) -> None:
-        """Leave the line: a waiter that was admitted frees the slot unused; one still waiting leaves its place."""
-        if future.done() and not future.cancelled():
-            self.leave(None, completed=False)
-            return
-        future.cancel()
-        self._line = type(self._line)(e for e in self._line if e[1] is not future)
+    def leave(self, place, turn, completed: bool) -> None:
+        """The request at `place` is over, however it ended: a waiter's place leaves the line, and the slot frees once the last of its holder's work has ended."""
+        import asyncio
 
-    def leave(self, turn, completed: bool) -> None:
-        """The admitted request is done and off the GPU: when its response reached its end and the request left the server holding its conversation (held_turns.reservation), reserve the slot for its lease's next request; then admit the next waiter. A request that failed, or whose caller left before its response ended, earns nothing: no next turn is coming that the reservation would serve."""
+        if place is not self._holder:
+            place.cancel()
+            self._line = type(self._line)(e for e in self._line if e[1] is not place)
+            return
+        with self._lock:
+            self._holder = None
+            if self._working:
+                loop = asyncio.get_running_loop()
+                self._free = (loop, lambda: self._freed(turn, completed))
+                return
+        self._freed(turn, completed)
+
+    def _freed(self, turn, completed: bool) -> None:
+        """The slot is free: when the last request's response reached its end and the request left the server holding its conversation (held_turns.reservation), reserve the slot for its lease's next request; then admit the next waiter. A request that failed, or whose caller left before its response ended, earns nothing: no next turn is coming that the reservation would serve."""
         from .held_turns import reservation
 
         self._serving = False
@@ -516,6 +651,7 @@ class Admission:
         lease, future = entry
         self._line.remove(entry)
         self._serving = True
+        self._holder = future
         if self._reserved is not None and self._reserved[0] == lease:
             self._reserved = None
         if self._timer is not None:
@@ -523,39 +659,54 @@ class Admission:
             self._timer = None
         future.set_result(True)
 
-    def entered_gpu(self) -> None:
+    def start_work(self) -> None:
+        """Count a piece of work of the request this thread runs for, or raise when that request is over."""
+        place = PLACE.get()
         with self._lock:
-            self._in_gpu += 1
+            if place is None or place is not self._holder:
+                raise RuntimeError(
+                    "the request this work is for no longer holds the slot"
+                )
+            self._working += 1
 
-    def left_gpu(self) -> None:
+    def end_work(self) -> None:
         with self._lock:
-            self._in_gpu -= 1
-            if self._in_gpu:
+            self._working -= 1
+            if self._working or self._free is None:
                 return
-            wakers, self._wakers = self._wakers, []
-        for loop, event in wakers:
-            loop.call_soon_threadsafe(event.set)
+            (loop, freed), self._free = self._free, None
+        # The loop closes only as the process ends, and no request waits for the slot then.
+        loop.call_soon_threadsafe(freed)
 
-    async def gpu_drained(self) -> None:
-        """Return once upstream's GPU loop holds no request."""
-        import asyncio
-
-        event = asyncio.Event()
-        with self._lock:
-            if not self._in_gpu:
-                return
-            self._wakers.append((asyncio.get_running_loop(), event))
-        await event.wait()
+    @contextmanager
+    def work(self):
+        self.start_work()
+        try:
+            yield
+        finally:
+            self.end_work()
 
 
 class AdmissionMiddleware:
-    """Admission to the generating routes: one request resident at a time, first come first served but for a held conversation's reserved next turn (Admission), the line as long as it is.
+    """Admission to the generating routes: one request resident at a time, first come first served but for a held conversation's reserved next turn (Admission), the line as long as it is. Once admitted, a request has the model it names loaded (LoadedModel), and when that fails it is answered with why; one whose caller has gone by the time the model is loaded goes no further.
 
-    A request carrying a lease (held_turns.LEASE_HEADER) is a turn of a conversation the server may hold between turns; the turn is set for the handler and the GPU thread to fill, and `POST /locus/release` with `{"lease": ...}` ends the lease. A request holds the slot from admission until its response is done, whatever ended it, and upstream's GPU loop has dropped it (Admission.gpu_drained) — a caller that disconnects ends its response while the loop is still prefilling or decoding for it. One resident request is the whole memory policy: the machine holds the weights, one cache, and one prefill's working set, never a batch, and whether that fits under the dial is not projectable from the request — memory is a function of upstream's forward pass over the request's exact shape, not of its token count: text and image tokens cost differently, the encoder's transient tracks pixels, and the allocator rounds on top, so a peak is fixed for a given shape and this pin but not linear in any count, not in any config, and not recoverable from other requests' peaks — so nothing is refused for memory; a request that does not fit dies in Metal, and the cut is made after the fact. It is also the whole throughput policy on this backend: a prefill saturates the GPU and starves every decode sharing it, and a batched decode over rows padded to the longest reads more cache per step than it saves in weights, so a second resident request costs more than it returns. The line behind the slot is as long as it is — a waiting caller holds its own request body in this process's heap and nothing else (the body is read off the socket while it waits, which is how its disconnect is seen, and a caller that disconnects leaves the line) — and /health says how long."""
+    A request carrying a lease (held_turns.LEASE_HEADER) is a turn of a conversation the server may hold between turns; the turn is set for the handler and the GPU thread to fill, and `POST /locus/release` with `{"lease": ...}` ends the lease. A request holds the slot from admission until its response is done, whatever ended it, and the last of its work has ended (Admission) — a caller that disconnects ends its response while the GPU loop is still prefilling or decoding for it. One resident request is the whole memory policy: the machine holds the weights, one cache, and one prefill's working set, never a batch, and whether that fits under the dial is not projectable from the request — memory is a function of upstream's forward pass over the request's exact shape, not of its token count: text and image tokens cost differently, the encoder's transient tracks pixels, and the allocator rounds on top, so a peak is fixed for a given shape and this pin but not linear in any count, not in any config, and not recoverable from other requests' peaks — so nothing is refused for memory; Metal fails a request that does not fit, and the cut is made after the fact. It is also the whole throughput policy on this backend: a prefill saturates the GPU and starves every decode sharing it, and a batched decode over rows padded to the longest reads more cache per step than it saves in weights, so a second resident request costs more than it returns. The line behind the slot is as long as it is — a waiting caller holds its own request body in this process's heap and nothing else (the body is read off the socket while it waits, which is how its disconnect is seen, and a caller that disconnects leaves the line) — and /health says how long."""
 
-    def __init__(self, asgi_app, admission):
+    def __init__(self, asgi_app, admission, loaded: LoadedModel, started_on=None):
         self.asgi_app = asgi_app
         self.admission = admission
+        self.loaded = loaded
+        # The server's runtime as it started, or None to serve on any.
+        self.started_on = started_on
+
+    def unlike(self) -> str | None:
+        """Why the runtime a request would be served on is no longer the one the server started on, which its request was counted on (ServedOnlyMiddleware), or None when it is (runtime). Asked once the request holds the slot, just before serving it imports what it needs."""
+        if self.started_on is None or runtime() == self.started_on:
+            return None
+        return (
+            f"this server's Python, packages, Locus code or Hugging Face cache have "
+            f"changed since it started: {RESTART}"
+        )
 
     async def _release(self, scope, receive, send):
         if scope.get("method") != "POST":
@@ -599,10 +750,10 @@ class AdmissionMiddleware:
             turn = Turn(lease)
             TURN.set(turn)
 
-        # A waiter's socket is watched for disconnect, and a disconnected waiter is never
-        # admitted: a prefill for a dead socket is minutes of GPU the line behind it pays
-        # for. What the watch read off the socket before admission (the request body) is
-        # replayed to the app, which sees the request whole.
+        # A waiter's socket is watched for disconnect, until its model is loaded, and a
+        # disconnected waiter goes no further: a prefill for a dead socket is minutes of GPU
+        # the line behind it pays for. What the watch read off the socket meanwhile (the
+        # request body) is replayed to the app, which sees the request whole.
         buffered: list = []
         gone = asyncio.Event()
 
@@ -613,32 +764,6 @@ class AdmissionMiddleware:
                 if message["type"] == "http.disconnect":
                     gone.set()
                     return
-
-        watcher = asyncio.create_task(watch())
-        admitted = self.admission.join(lease)
-        left = asyncio.create_task(gone.wait())
-
-        async def settle(*tasks):
-            """Every helper ended and awaited, whatever it was doing, and the place in line left — the slot handed back if it was already granted: on every exit but the admitting one, admission is left exactly as found."""
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self.admission.withdraw(admitted)
-
-        try:
-            await asyncio.wait({admitted, left}, return_when=asyncio.FIRST_COMPLETED)
-        except asyncio.CancelledError:
-            # The caller's own task is being cancelled (the server shutting down): a place
-            # left in line would be granted later with nobody to free the slot, and nothing
-            # would ever be admitted again.
-            await settle(watcher, left)
-            raise
-        if gone.is_set():
-            await settle(watcher, left)
-            return
-        left.cancel()
-        watcher.cancel()
-        await asyncio.gather(left, watcher, return_exceptions=True)
 
         async def replay():
             if buffered:
@@ -655,18 +780,42 @@ class AdmissionMiddleware:
             if message["type"] == "http.response.body" and not message.get("more_body"):
                 completed = True
 
-        self.admission.running += 1
+        def load(model, settings) -> str | None:
+            """Why the model did not load, or None once it has."""
+            with self.admission.work():
+                try:
+                    self.loaded.load(model, settings)
+                except Refused as why:
+                    return str(why)
+
+        unloaded = unlike = None
+        place = self.admission.join(lease)
+        PLACE.set(place)
+        watcher = asyncio.create_task(watch())
+        left = asyncio.create_task(gone.wait())
         try:
-            return await self.asgi_app(scope, replay, sending)
+            await asyncio.wait({place, left}, return_when=asyncio.FIRST_COMPLETED)
+            if not gone.is_set():
+                unlike = self.unlike()
+            if not gone.is_set() and unlike is None and MODEL in scope:
+                unloaded = await asyncio.to_thread(load, *scope[MODEL])
+            if not gone.is_set() and unlike is None and unloaded is None:
+                left.cancel()
+                watcher.cancel()
+                await asyncio.gather(left, watcher, return_exceptions=True)
+                return await self.asgi_app(scope, replay, sending)
         finally:
-            # The response ending is not the request leaving the GPU: a caller that
-            # disconnects ends its response while the loop still prefills or decodes it,
-            # so the slot is held until the loop has dropped every request it holds.
-            try:
-                await self.admission.gpu_drained()
-            finally:
-                self.admission.running -= 1
-                self.admission.leave(turn, completed)
+            # First, and without waiting on anything, so every way out leaves admission, the
+            # request's own task being cancelled among them.
+            self.admission.leave(place, turn, completed)
+            left.cancel()
+            watcher.cancel()
+        if unlike is not None:
+            logger.error(unlike)
+            await _send_json(send, 409, {"detail": unlike})
+        if unloaded is not None:
+            logger.error(unloaded)
+            await _send_json(send, 503, {"detail": unloaded})
 
 
 class TelemetryMiddleware:
@@ -705,76 +854,22 @@ class TelemetryMiddleware:
         try:
             await self.asgi_app(scope, receive, sending)
         finally:
-            summary = telemetry.end()
-            images = embed_step.get("images")
-            embed = (
-                f", embed step {embed_step['seconds']:.1f}s, {images} "
-                f"image{'' if images == 1 else 's'} in the request, "
-                f"{embed_step['encoded']} encoded"
-                if embed_step
-                else ""
-            )
-            logger.info(
-                f"request {telemetry.request_id} done in {time.time() - started:.1f}s{embed}: wired max {summary['max_system_wired_gib']} GiB, end {summary['end']}"
-            )
-            mx.clear_cache()
-
-
-EXPECTED_LIFESPAN_SHA256 = {
-    "_application_lifespan": "068cf2df22a75ff1fc2fcb7a87e6bf0104716971117a06cc6e159e6a2f7978c2",
-    "_preload_models": "db20412110ec6b6fb69c62080f96bbafd0cc01f7833aef1bc9eb0e898430d90c",
-}
-
-
-class LoadedAtStartupMiddleware:
-    """The server's startup ends only once the served model has loaded, and fails when the load does.
-
-    Upstream starts loading the model in a task its startup does not wait for (_application_lifespan), and a load that fails is logged and recorded in `runtime.preload_failures` while the server goes on serving nothing (_preload_models). This holds the lifespan's `startup.complete` until the load has ended. uvicorn binds the port only after startup, so the port answers only once the model is loaded — what scripts/start-server.sh waits for — and a failed load is sent as `startup.failed`, on which uvicorn exits the process with the load's error."""
-
-    @staticmethod
-    def verify_upstream() -> None:
-        """Refuse the boot unless upstream's startup and model load are the pinned source (patching.py)."""
-        import importlib
-
-        from .patching import expect_source
-
-        upstream = importlib.import_module("mlx_vlm.server.app")
-        for name, sha in EXPECTED_LIFESPAN_SHA256.items():
-            expect_source(
-                "loaded at startup",
-                name,
-                getattr(upstream, name),
-                sha,
-                "The wait rests on the startup loading the served model in one task that "
-                "clears runtime.preload_in_progress when it ends and records a failed load "
-                "under runtime.preload_failures['text_generation'] — re-verify both against "
-                "the installed version, then re-pin (analysis/src/locus/analysis/mlx/serve.py).",
-            )
-
-    def __init__(self, asgi_app):
-        self.asgi_app = asgi_app
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "lifespan":
-            return await self.asgi_app(scope, receive, send)
-        import asyncio
-        import importlib
-
-        runtime = importlib.import_module("mlx_vlm.server.app").runtime
-
-        async def sending(message):
-            if message["type"] == "lifespan.startup.complete":
-                while runtime.preload_in_progress:
-                    await asyncio.sleep(0.5)
-                failed = runtime.preload_failures.get("text_generation")
-                if failed is not None:
-                    message = {
-                        "type": "lifespan.startup.failed",
-                        "message": f"the served model {failed['model']} did not load: {failed['error']}",
-                    }
-            await send(message)
-
-        return await self.asgi_app(scope, receive, sending)
+            try:
+                summary = telemetry.end()
+                images = embed_step.get("images")
+                embed = (
+                    f", embed step {embed_step['seconds']:.1f}s, {images} "
+                    f"image{'' if images == 1 else 's'} in the request, "
+                    f"{embed_step['encoded']} encoded"
+                    if embed_step
+                    else ""
+                )
+                logger.info(
+                    f"request {telemetry.request_id} done in {time.time() - started:.1f}s{embed}: wired max {summary['max_system_wired_gib']} GiB, end {summary['end']}"
+                )
+            finally:
+                mx.clear_cache()
+                roll_own_log()
 
 
 class HealthMemoryMiddleware:
@@ -820,19 +915,15 @@ class HealthMemoryMiddleware:
 
 
 def install_prompt_recording() -> None:
-    """Record each request's rendered prompt — the exact templated string upstream hands the tokenizer — to data/mlx/rendered_prompt.txt, latest request winning. Upstream exposes the rendering nowhere (its response and debug log carry only counts), and the rendering is the one place image placement is checkable against the wire, so the server writes it where the integration suite and a reader can open it."""
+    """Record each request's rendered prompt — the exact templated string upstream hands the tokenizer — to one file (paths.rendered_prompt), latest request winning. Upstream exposes the rendering nowhere (its response and debug log carry only counts), and the rendering is the one place image placement is checkable against the wire, so the server writes it where the integration suite and a reader can open it."""
     from mlx_vlm.server import openai as server_openai
-
-    from .paths import rendered_prompt
 
     render = server_openai.apply_chat_template
 
     def recording(*args, **kwargs):
         rendered = render(*args, **kwargs)
         if isinstance(rendered, str):
-            path = rendered_prompt()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(rendered)
+            paths.rendered_prompt().write_text(rendered)
         return rendered
 
     server_openai.apply_chat_template = recording
@@ -965,10 +1056,13 @@ EXPECTED_GPU_LIFECYCLE_SHA256 = {
 
 
 def install_gpu_tracking(admission: Admission) -> None:
-    """Count the requests upstream's GPU loop holds, so admission frees its slot only once the loop has dropped them.
+    """Count upstream's part of a request's work (Admission), so admission frees its slot only once upstream is done with the request: its lookup of the model, and the generation, until the GPU loop has dropped it. And end the server when that loop dies, since nothing it held would ever be dropped.
 
-    ResponseGenerator.generate runs on a worker thread the caller's handler awaits: it preprocesses the request (tokenizing, loading and resizing images — seconds for a large image set), builds one QueuedGenerationRequest, and hands it to the GPU loop's queue; the loop answers a request that carries no session on the request's own rqueue and ends every such request it took with a terminal message — None when it finishes or is cancelled (sent after the request is out of its batch), an exception when starting or stepping it fails. A caller that disconnects while generate is still preprocessing ends its response at once, but the worker thread runs on and queues the request anyway. So a request is counted from the moment generate starts until the first terminal message put on its rqueue — or until generate raises before building one, which queues nothing. A request with a session is answered on the session instead, and the loop can suspend it with no terminal message at all; only a resumable stream carries one — upstream's continuation middleware decides which request fields make a stream resumable, and its start_generation gives such a stream its session — and ServedOnlyMiddleware refuses those fields (REFUSED_FIELDS). Every path to those messages and to a session lives in the pinned functions, so the count is keyed to their exact source and the server refuses to boot on drift (patching.py owns the policy)."""
+    ResponseGenerator.generate runs on a worker thread the caller's handler awaits: it preprocesses the request (tokenizing, loading and resizing images — seconds for a large image set), builds one QueuedGenerationRequest, and hands it to the GPU loop's queue; the loop answers a request that carries no session on the request's own rqueue and ends every such request it took with a terminal message — None when it finishes or is cancelled (sent after the request is out of its batch), an exception when starting or stepping it fails. A caller that disconnects while generate is still preprocessing ends its response at once, but the worker thread runs on and queues the request anyway. So a request is counted from the moment generate starts, which it does only while its request holds the slot, until the first terminal message put on its rqueue — or until generate raises before building one, which queues nothing. The handler's call to get_cached_model, on a worker thread too, would unload the model of whichever request was being served if it ran late, so it runs only while its request holds the slot.
+
+    What the loop does not catch ends its thread with no terminal message to anyone, and, while it loads a model, with nothing to end the load's wait. The process ends at once instead, before the thread's own cleanup: every caller's connection breaks, and the next request or run starts another server (lifecycle.up). A loop that hangs rather than dies is not noticed. A request with a session is answered on the session instead, and the loop can suspend it with no terminal message at all; only a resumable stream carries one — upstream's continuation middleware decides which request fields make a stream resumable, and its start_generation gives such a stream its session — and ServedOnlyMiddleware refuses those fields (REFUSED_FIELDS). Every path to those messages and to a session lives in the pinned functions, so the count is keyed to their exact source and the server refuses to boot on drift (patching.py owns the policy)."""
     from mlx_vlm.server import continuation, generation
+    from mlx_vlm.server import openai as server_openai
 
     from .patching import expect_source
 
@@ -1023,7 +1117,7 @@ def install_gpu_tracking(admission: Admission) -> None:
                     item is None or isinstance(item, BaseException)
                 ) and not ended.is_set():
                     ended.set()
-                    admission.left_gpu()
+                    admission.end_work()
 
             self.rqueue.put = tracking
 
@@ -1031,50 +1125,82 @@ def install_gpu_tracking(admission: Admission) -> None:
 
     def tracked_generate(self, *args, **kwargs):
         built.request = False
-        admission.entered_gpu()
+        admission.start_work()
         try:
             return generate(self, *args, **kwargs)
         except BaseException:
             if not built.request:
-                admission.left_gpu()
+                admission.end_work()
             raise
+
+    get_cached_model = server_openai.get_cached_model
+
+    def tracked_get(*args, **kwargs):
+        with admission.work():
+            return get_cached_model(*args, **kwargs)
+
+    run = generation.ResponseGenerator._run_impl
+
+    def running(self):
+        try:
+            return run(self)
+        except BaseException:  # noqa: BLE001
+            try:
+                logger.critical("the GPU thread died: exiting", exc_info=True)
+            finally:
+                os._exit(1)
 
     generation.QueuedGenerationRequest = TrackedRequest
     generation.ResponseGenerator.generate = tracked_generate
+    generation.ResponseGenerator._run_impl = running
+    # The name the chat handler calls, whose source chat_turns.py pins.
+    server_openai.get_cached_model = tracked_get
 
 
-def install_qwen3(context_tokens: int) -> None:
-    """Qwen's own patches: each image encoded alone and kept, up to `context_tokens` image tokens, and its attention through mlx's fused kernel."""
+def install_qwen3(kept: KeptFeatures) -> None:
+    """Qwen's own patches: each image encoded alone and kept, and its attention through mlx's fused kernel."""
     from .fused_attention import install_fused_attention
     from .image_features import install_image_features
 
-    install_image_features(context_tokens)
-    logger.info(
-        f"per-image vision encode installed: each of a request's images encodes alone, and up to {context_tokens} image tokens of encoded images are kept, so one already encoded is not encoded again"
-    )
+    install_image_features(kept)
     install_fused_attention()
     logger.info(
-        "fused attention installed: Qwen's attention reads every chunk of more than eight tokens through mlx's fused kernel, never materializing the score table"
+        "qwen3 installed: each of a request's images encodes alone and is kept, up to a context of image tokens, so one already encoded is not encoded again, and attention reads every chunk of more than eight tokens through mlx's fused kernel, never materializing the score table"
     )
 
 
-def install_gemma4(context_tokens: int) -> None:
-    """Gemma 4's own patches (gemma4.py), its encoded images kept up to `context_tokens` image tokens."""
+def install_gemma4(kept: KeptFeatures) -> None:
+    """Gemma 4's own patches (gemma4.py), but for those each load of a Gemma 4 model makes (prepare_gemma4)."""
     from .gemma4 import (
         install_image_aligned_prefill,
         install_image_features,
         install_image_scatter,
-        install_processor_contract,
         install_reasoning_markers,
     )
 
-    install_processor_contract()
     install_reasoning_markers()
-    install_image_features(context_tokens)
+    install_image_features(kept)
     install_image_scatter()
     install_image_aligned_prefill()
+    logger.info(
+        "gemma4 installed: each of a request's images encodes alone and is kept, up to a context of image tokens, their features are placed in the prompt by a scatter, an image prompt prefills in chunks ending at image boundaries with the image overlay on the sliding layers within their window, and returned thinking has no channel header"
+    )
+
+
+def prepare_gemma4(model: str, settings: dict) -> None:
+    """What a load of the Gemma 4 model `model` needs first. The processor contract needs the canonical chat template, so a deployment that never serves Gemma 4 never fetches it. The prefill step is the model's own: no chunk is shorter than the step, and it is high enough for the model's query heads that every chunk keeps its scores out of memory (gemma4.py); a held conversation's turn prefills at least that much. The shared-KV check, up to the model's context, allocates gigabytes, so it runs while no model is loaded."""
+    from . import held_turns
+    from .gemma4 import install_processor_contract, prefill_step
     from .shared_kv_attention import install_shared_kv_attention
 
+    install_processor_contract()
+    step = prefill_step(model, int(settings["env"]["PREFILL_STEP_SIZE"]))
+    os.environ["PREFILL_STEP_SIZE"] = str(step)
+    held_turns.reset(min_suffix=step)
+    logger.info(
+        f"{model}: prefill step {step} tokens, for its query heads; images encode at the size they are sent, and the canonical chat template renders with a system message's parts joined, a replayed thought closed at its last character, an assistant message's text before its tool calls and a tool reply's parts in the order sent"
+    )
+    context_tokens = int(settings["env"]["MAX_KV_SIZE"])
     difference = install_shared_kv_attention(context_tokens)
     if difference is None:
         logger.info(
@@ -1084,23 +1210,16 @@ def install_gemma4(context_tokens: int) -> None:
         logger.warning(
             f"shared-KV attention not installed, so every decode step reads Gemma 4's full-attention layers through mlx's own kernel, which loads each KV head's keys and values once for every query head that reads them: {difference} (shared_kv_attention.py)"
         )
-    logger.info(
-        f"gemma4 installed: an image is encoded at the size it was sent, each of a request's images encodes alone and up to {context_tokens} image tokens of encoded images are kept, their features are placed in the prompt by a scatter, an image prompt prefills in chunks ending at image boundaries with the image overlay on the sliding layers within their window, the canonical chat template renders with a system message's parts joined, a replayed thought closed at its last character, an assistant message's text before its tool calls and a tool reply's parts in the order sent, and returned thinking has no channel header"
-    )
 
 
-# Each supported family's own patches. A card of any other family is refused when the roster is
-# read (cards.Family).
+# Each supported family's own patches, all installed at boot whichever models are served. A card of
+# any other family is refused when the roster is read (cards.Family), and a request by its settings
+# (carried_settings).
 FAMILY_PATCHES = {"qwen3": install_qwen3, "gemma4": install_gemma4}
 
 
-def held_min_suffix(family: str) -> int:
-    """The fewest tokens a held conversation's turn prefills: for Gemma 4 its prefill step as the boot set it, the shortest chunk its prefill runs; none for Qwen, whose attention holds at most eight rows of scores for a chunk of any length (fused_attention.py)."""
-    return int(os.environ["PREFILL_STEP_SIZE"]) if family == "gemma4" else 0
-
-
 def main() -> None:
-    """The server's entry point: a refusal from anywhere below ends the boot with its message as the exit message."""
+    """The server's entry point, which lifecycle.py starts: a refusal from anywhere below ends the boot with its message as the exit message."""
     try:
         _boot()
     except Refused as refusal:
@@ -1108,25 +1227,14 @@ def main() -> None:
 
 
 def _boot() -> None:
-    require_extra("mlx.core", "mlx_vlm", "uvicorn", "pillow_heif")
     install_log_handler()
-    from locus.analysis.model.cards import LocalCard, cards_of, local_card
-
-    if len(sys.argv) != 2:
-        raise SystemExit(
-            f"usage: locus-mlx-serve <card name>; openai-compatible cards: "
-            f"{cards_of(LocalCard)}"
-        )
-    slug = sys.argv[1]
-    card = local_card(slug)
-    undeclared = undeclared_count_env(slug)
-    if undeclared:
-        raise SystemExit(
-            f"{', '.join(undeclared)} set in the environment and not in the serving env "
-            f"of {slug!r} (serve.serving_env): each changes how a request is counted, and "
-            f"pricing counts with the serving env alone (count.py), so the server would "
-            f"count differently from every price. Unset it, then boot."
-        )
+    # Before anything else: the process that loses the account's one server goes no further, and
+    # all the time the boot takes, mlx's import included, is time macOS has to take back a dead
+    # server's memory (lifecycle.py).
+    lifecycle.claim()
+    # Before anything is imported from it.
+    started_on = runtime()
+    require_extra("mlx.core", "mlx_vlm", "uvicorn", "pillow_heif")
 
     cap = _wired_cap_bytes()
     import mlx.core as mx
@@ -1135,46 +1243,19 @@ def _boot() -> None:
     mx.set_wired_limit(cap)
     mx.set_memory_limit(cap)
 
-    hf_repo = card.model
-    host, port = card.bind
-    # Before any GPU work: the shared-KV check (gemma4) allocates gigabytes, which a boot that the
-    # guard will refuse must not put beside the resident server.
-    refuse_if_resident(port, host)
-
-    os.environ["MLX_VLM_PRELOAD_MODEL"] = hf_repo
-    # The serving env — SERVER_ENV and what the card sets — beats an inherited shell value,
-    # loudly. To override, edit the card or SERVER_ENV.
-    for key, value in serving_env(slug).items():
-        inherited = os.environ.get(key)
-        if inherited is not None and inherited != value:
-            logger.warning(
-                f"{key}={inherited!r} in the environment; the serving env says {value!r} and wins"
-            )
-        os.environ[key] = value
-    # Gemma 4's chunks are never shorter than the step, so the step is the model's own: high
-    # enough for its query heads that every chunk keeps its scores out of memory (gemma4.py).
-    if card.family == "gemma4":
-        from .gemma4 import prefill_step
-
-        step = prefill_step(hf_repo, int(SERVER_ENV["PREFILL_STEP_SIZE"]))
-        os.environ["PREFILL_STEP_SIZE"] = str(step)
-        logger.info(f"prefill step {step} tokens, for {hf_repo}'s query heads")
-
     from .telemetry import memory_snapshot
 
     logger.info(
         f"Wired and memory limits set to {cap // 2**20} MB (the iogpu.wired_limit_mb sysctl — the operator's dial). The wired limit keeps up to that many bytes resident (mlx.core.set_wired_limit). The memory limit matches it so the allocator reclaims its own cache at the dial instead of growing past it toward MLX's default of 1.5x the device's recommended working set; past the limit MLX keeps allocating while the machine still has RAM or swap and raises when it has neither (mlx.core.set_memory_limit)."
     )
     logger.info(f"Boot memory snapshot: {memory_snapshot()}")
-    logger.info(
-        f"Serving {hf_repo} ({slug}) via upstream mlx_vlm.server on {host}:{port} (card base_url)"
-    )
 
     from .held_turns import install_held_turns, verify_upstream
 
-    # First: the held conversation patches functions other patches wrap, so their upstream
-    # source is verified before anything replaces it.
+    # First: the held conversation and the swap rest on functions the patches replace, so their
+    # upstream source is verified before anything does.
     verify_upstream()
+    LoadedModel.verify_upstream()
     install_heif_decode()
     install_preprocess_serializer()
     install_embed_step()
@@ -1204,31 +1285,32 @@ def _boot() -> None:
         "tool calls installed: a call one known repair away from readable is read, and any other unreadable call leaves the turn as its text"
     )
 
-    # Last: Gemma 4's wraps PromptProcessingBatch.__init__, which the presence penalty verifies.
-    FAMILY_PATCHES[card.family](card.context_tokens)
+    # After the presence penalty, which verifies the PromptProcessingBatch.__init__ that Gemma 4's
+    # patch wraps. Nothing is kept until a load sets the bound (LoadedModel).
+    kept = KeptFeatures(0)
+    for install in FAMILY_PATCHES.values():
+        install(kept)
 
     admission = Admission()
     install_gpu_tracking(admission)
     # After every other patch, over the request class, the batch constructor and the prefill step
-    # as they leave them. Gemma 4's prefill is never shorter than its step (gemma4.chunk_end), so
-    # a held conversation's turn prefills at least that much.
-    min_suffix = held_min_suffix(card.family)
-    install_held_turns(min_suffix)
+    # as they leave them.
+    install_held_turns()
     logger.info(
-        "held turns installed: a leased conversation's cache is held between its turns, a later "
-        "turn prefilling only what it adds"
-        + (f", at least {min_suffix} tokens" if min_suffix else "")
-        + ", and the GPU is reserved for its next turn for as long as its prefills took"
+        "held turns installed: a leased conversation's cache is held between its turns, a later turn prefilling only what it adds, and the GPU is reserved for its next turn for as long as its prefills took"
     )
+    loaded = LoadedModel(kept)
     app.add_middleware(HealthMemoryMiddleware, admission=admission)
     app.add_middleware(TelemetryMiddleware)
-    app.add_middleware(AdmissionMiddleware, admission=admission)
-    app.add_middleware(ServedOnlyMiddleware, served=hf_repo)
-    LoadedAtStartupMiddleware.verify_upstream()
-    app.add_middleware(LoadedAtStartupMiddleware)
+    app.add_middleware(
+        AdmissionMiddleware, admission=admission, loaded=loaded, started_on=started_on
+    )
+    app.add_middleware(ServedOnlyMiddleware, started_on=started_on)
 
-    serve_guarded(app, port, host=host)
+    import uvicorn
 
-
-if __name__ == "__main__":
-    main()
+    logger.info(
+        f"serving Locus's requests via upstream mlx_vlm.server on {paths.socket_path()} (pid {os.getpid()})"
+    )
+    roll_own_log()
+    uvicorn.run(app, uds=str(paths.socket_path()))

@@ -201,8 +201,8 @@ def installed(monkeypatch):
         monkeypatch.setattr(held_turns, name, getattr(held_turns, name))
 
     def install(min_suffix):
-        held_turns.install_held_turns(min_suffix)
-        held_turns._held = None
+        held_turns.install_held_turns()
+        held_turns.reset(min_suffix)
 
     return install
 

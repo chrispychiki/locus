@@ -1,6 +1,6 @@
 """Unit tests for the shared-KV attention patch — no model checkpoint, no server.
 
-The patch's claims are that its kernels give mlx's own output bit for bit on the calls it takes, that the boot check decides from that equality and notices when it fails, and that every call out of scope reaches upstream's helper; each is asserted against real mlx calls.
+The patch's claims are that its kernels give mlx's own output bit for bit on the calls it takes, that the check before a load decides from that equality and notices when it fails, and that every call out of scope reaches upstream's helper; each is asserted against real mlx calls.
 """
 
 import locus.analysis.mlx.shared_kv_attention as sk
@@ -140,7 +140,7 @@ class TestInstall:
     @pytest.mark.parametrize(
         "pin", ["EXPECTED_HELPER_SHA256", "EXPECTED_ATTENTION_CALL_SHA256"]
     )
-    def test_refuses_boot_on_upstream_source_drift(self, monkeypatch, pin):
+    def test_refuses_the_load_on_upstream_source_drift(self, monkeypatch, pin):
         monkeypatch.setattr(sk, pin, "0" * 64)
         before = language.scaled_dot_product_attention
         with pytest.raises(Refused, match="upstream drift"):
@@ -151,9 +151,12 @@ class TestInstall:
         monkeypatch.setattr(
             sk, "differs_from_mlx", lambda context, gpu: "3 values differ"
         )
-        before = language.scaled_dot_product_attention
+        # What an earlier model's check, up to its own context, left bound.
+        monkeypatch.setattr(language, "scaled_dot_product_attention", object())
         assert sk.install_shared_kv_attention(CONTEXT) == "3 values differ"
-        assert language.scaled_dot_product_attention is before
+        assert (
+            language.scaled_dot_product_attention is base.scaled_dot_product_attention
+        )
 
     def test_rebinds_gemma_s_helper_and_nothing_else(self):
         assert sk.install_shared_kv_attention(CONTEXT) is None

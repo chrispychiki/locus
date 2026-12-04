@@ -18,12 +18,11 @@ Config is a client-side notion only: every value is sent explicitly on every req
 The server is upstream mlx-vlm behind an operational layer; it holds no opinion of ours. max_tokens caps total generation, thinking included, so it sits above thinking_budget, and is sized from measurement: thinking_budget plus 8192 of visible output — every visible output measured in operation (answers, verdict batches up to 29 claims, claim-extraction JSON) sits under ~2.5k tokens, so 8192 is ~3x the observed maximum.
 Resize from new measurements, never by feel.
 
-An openai-compatible card also declares its `family`, `image_tokens`, and `base_url`.
+An openai-compatible card also declares its `family` and `image_tokens`.
 The bundled server bounds its memory with patches bound to each supported family's modules (Qwen's in mlx/fused_attention.py and mlx/image_features.py, Gemma 4's in mlx/gemma4.py), so a model outside those families would be served without those bounds, and the count's per-image shortcut has been judged on those families' processors alone (mlx/count.py JUDGED_PROCESSORS); `family` states the card's membership, one of Family.
 `image_tokens` is a table keyed by an analysis's two kinds of screenshot, `activity_screenshots` (the pushed set) and `pulled_screenshots` (the served pulls). Each value is the token count of one screenshot of that kind at any viewport: the renderer draws the screenshot at the largest size on the model's grid whose cost in the server's count fits the value (budget.image_geometry). Pricing counts the window's screenshots at the activity value, so how much a window holds follows the card.
 An openai-compatible card whose model thinks inside other markers than upstream's `<think>` and `</think>` declares them as `thinking_markers = [start, end]`: the bundled server's thinking budget and thinking-aware grammar match those tokens (mlx/serve.py serving_env).
 An openai-compatible card may also declare `chat_template_kwargs`, a table of options to the model's chat template, sent verbatim on every request in the field of that name, the one vLLM and SGLang take; the bundled server hands it to the template (mlx/chat_turns.py).
-`base_url` is the OpenAI-compatible endpoint the backend dials, an http URL with an explicit host and port (the bundled server speaks plain http) — and the one home for that address: the bundled mlx server derives its bind host/port from the same field at boot, so analysis and the server cannot drift. A machine runs one local server, holding one model at a time, so every local card's base_url names the same host and port, and a roster whose local cards name two refuses.
 Gemini cards carry none of these: their image dial is `media_resolution`, the same table keyed by the same two kinds, mapping each to the tier it rides (screenshot_tier says what a kind left out rides) — flat-priced per image within a tier, with the choosing rationale beside the dial in the card file.
 
 A `pricing` block — per-token prices in USD per million tokens (fresh input, cached input, output; thinking bills at the output rate) — is what declares a card's calls billed, the same way `conversation` declares its client: a card with prices has every generation call spend-governed (walled and ledgered, spend.py) at exactly those rates, and a card without them is free.
@@ -38,7 +37,6 @@ Extend Sampling only after verifying the engine honors the new field at the draw
 import tomllib
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict, get_args
-from urllib.parse import urlparse
 
 from locus.evidence.refusal import Refused
 from pydantic import (
@@ -152,21 +150,6 @@ def screenshot_tier(table: MediaResolution, *, pushed: bool) -> str | None:
     return table.get("pulled_screenshots")
 
 
-def _endpoint(url: str) -> str:
-    try:
-        parsed = urlparse(url)
-        port = parsed.port
-    except ValueError:
-        parsed, port = None, None
-    if parsed is None or parsed.scheme != "http" or not parsed.hostname or not port:
-        raise ValueError(
-            "an absolute http URL with an explicit host and port (http://host:port/...): "
-            "the bundled server speaks plain http, and analysis and the server agree on "
-            "one endpoint"
-        )
-    return url
-
-
 class _Card(BaseModel):
     """What every card declares, whichever client it names."""
 
@@ -220,7 +203,7 @@ class _Card(BaseModel):
 
 
 class LocalCard(_Card):
-    """A card for an OpenAI-compatible server — the bundled mlx server at `base_url`."""
+    """A card for an OpenAI-compatible server — the bundled mlx server."""
 
     conversation: Literal["openai-compatible"]
     max_tokens: Tokens = Field(
@@ -238,9 +221,6 @@ class LocalCard(_Card):
     image_tokens: ImageTokens = Field(
         description="the per-image token value each kind of screenshot is drawn and priced at"
     )
-    base_url: Annotated[str, AfterValidator(_endpoint)] = Field(
-        description="the endpoint the local backend dials and the bundled server binds"
-    )
     thinking_markers: (
         Annotated[list[Word], Field(min_length=2, max_length=2)] | None
     ) = Field(None, description="the model's [start, end] thinking tokens")
@@ -257,12 +237,6 @@ class LocalCard(_Card):
     @property
     def output_ceiling(self) -> int:
         return self.max_tokens
-
-    @property
-    def bind(self) -> tuple[str, int]:
-        """The host and port of base_url: where analysis dials the local server and where the server listens."""
-        parsed = urlparse(self.base_url)
-        return parsed.hostname, parsed.port
 
     @model_validator(mode="after")
     def _room_to_answer(self):
@@ -387,7 +361,7 @@ def _read(path: Path) -> dict:
 
 
 def _cards() -> dict[str, Card]:
-    """Every card the roster declares, read fresh: the files are the truth, so an edit takes effect on the next lookup. Every file becomes its card type here (card_from). The cross-card invariants hold here too: no two cards declare the same model, at most one is marked `default`, and every openai-compatible card names the same host and port (LocalCard.bind)."""
+    """Every card the roster declares, read fresh: the files are the truth, so an edit takes effect on the next lookup. Every file becomes its card type here (card_from). The cross-card invariants hold here too: no two cards declare the same model, and at most one is marked `default`."""
     directory = cards_dir()
     if not directory.is_dir():
         raise Refused(
@@ -412,18 +386,6 @@ def _cards() -> dict[str, Card]:
         raise Refused(
             f"{len(marked)} cards declare `default = true` in {directory} "
             f"({marked}) — exactly one card may be the default; unmark the rest"
-        )
-    binds = {
-        name: f"{card.bind[0]}:{card.bind[1]}"
-        for name, card in cards.items()
-        if isinstance(card, LocalCard)
-    }
-    if len(set(binds.values())) > 1:
-        raise Refused(
-            f"the openai-compatible cards in {directory} name different hosts or ports "
-            f"in their base_url ({binds}) — a machine runs one local server, holding one "
-            f"model at a time, so every local card names the one address it listens on; "
-            f"give them all the same host and port"
         )
     return cards
 

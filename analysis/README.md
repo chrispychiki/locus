@@ -34,14 +34,14 @@ Work over several analyses is a Python script over `locus.analysis.analyses`; it
 
 ## Model backends
 
-Each model has a card, one file in `config/cards/` under the deployment root, and the card's `conversation` picks its backend: `gemini`, or `openai-compatible` at the card's `base_url`. `model/cards.py` says what a valid card of each is. On both, the model's context is the only limit on how many screenshots a call can carry. To add a backend, read `model/factory.py`, which says what one must be and what adding one takes.
+Each model has a card, one file in `config/cards/` under the deployment root, and the card's `conversation` picks its backend: `gemini`, or `openai-compatible`. `model/cards.py` says what a valid card of each is. On both, the model's context is the only limit on how many screenshots a call can carry. To add a backend, read `model/factory.py`, which says what one must be and what adding one takes.
 
 - **Gemini-direct** — Google's [Interactions API](https://ai.google.dev/gemini-api/docs/interactions), which holds the conversation on Google's side. Screenshots upload through the [Files API](https://ai.google.dev/gemini-api/docs/files). Spends money on every call, inside the deployment's spend walls (Counting and pricing, below).
 - **local** — an OpenAI-compatible server sharing a filesystem: images travel as file paths, nothing is re-encoded. A call to the bundled mlx server (The local server, below) spends nothing.
 
 ## Counting and pricing
 
-- **Counts are exact, and computed fresh each time.** A price counts the model-payload a run would send. A local card is counted on this machine without its server running, but from the model's files, so it can be priced only once its server has booted once and downloaded them. A Gemini card's text is counted by Gemini's own free `countTokens`, and each screenshot at the flat cost of its tier; the count leaves out only the request's tool declaration (about 100 tokens).
+- **Counts are exact, and computed fresh each time.** A price counts the model-payload a run would send. A local card is counted on this machine without its server running, but from the model's files, so it can be priced only once they are on this machine: `locus-mlx-chat` downloads them (Run, below). A Gemini card's text is counted by Gemini's own free `countTokens`, and each screenshot at the flat cost of its tier; the count leaves out only the request's tool declaration (about 100 tokens).
 - **Never budget against bytes or characters.** Noise collapse makes byte size anti-correlated with event-stream size: a slice many times larger on disk can project to a small fraction of the tokens.
 - **An analysis is priced against turn 1** — the only turn that exists before anything runs. What the model will think, write, or ask to see cannot be counted before they have been asked, so it is not counted: an analysis fits when its turn-1 model-payload comes in under `headroom` × the model's context, and the rest of the context is left for the later turns (`headroom` declared on each card beside `context_tokens`, because the room the later turns need differs by card).
   Every turn after the first is measured exactly, at the wire, against the context genuinely left — when the model pulls screenshots mid-call, the engine serves what fits and tells them plainly what did not. On every card, what is left counts the next reply's output ceiling as spent, so a turn that fills the rest still leaves its answer room.
@@ -72,44 +72,52 @@ The oracle (`oracle.py` over `ground/`) is a parked proof of concept: nothing in
 ## The local server (mlx)
 
 A thin layer over the upstream [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) OpenAI-compatible server, at `src/locus/analysis/mlx/`.
-Each local card (`config/cards/qwen3.6-35b-a3b-6bit.toml`, `config/cards/gemma-4-26b-a4b-6bit.toml`) owns the endpoint it dials (`base_url`) and which repo and context the server loads; this layer boots that declaration.
+Each local card (`config/cards/qwen3.6-35b-a3b-6bit.toml`, `config/cards/gemma-4-26b-a4b-6bit.toml`) owns which repo and context the server loads. One server serves them all, with one model loaded at a time, and swaps to whichever the next request names.
 Images travel as plain absolute paths on the shared filesystem, so request size never bounds visual context, and nothing leaves the machine.
 
-Apple Silicon only (MLX), installed as the `mlx` extra: `uv sync --extra mlx` at the deployment root. Models load from `mlx-community` on first run.
+Apple Silicon only (MLX), installed as the `mlx` extra: `uv sync --extra mlx` at the deployment root.
 
 ### Run
 
 ```sh
 sudo sysctl iogpu.wired_limit_mb=<mb>   # the operator's dial — set from what the machine tolerates
-scripts/start-server.sh qwen3.6-35b-a3b-6bit
+uv run locus-mlx-chat --model qwen3.6-35b-a3b-6bit --prompt "say hello"   # once per model: it downloads the model first
 ```
 
-The script detaches the server, logs it to `data/mlx/serve.log` under the deployment root, and returns when it answers, which it does only once the model has loaded — or fails with the log's tail when it doesn't, a model that fails to load included. `uv run locus-mlx-serve <card name>` is the same server in the foreground. Either way it refuses to boot with the sysctl unset, or while another local model server is running in the same user account, whichever deployment booted it, or anything else holds its port, a server in another account included: two resident models is a state a machine does not recover from.
+There is nothing to start. The first process that needs the server starts it: a run on a local card, or `locus-mlx-chat`. It stays up, the last model it served in memory, until you stop it, so the next run on that model doesn't load it again, or encode again any screenshot the server has kept. The `locus analyze --run` result, and a script or `locus-mlx-chat` as it exits, say that it's still up.
+
+`scripts/stop-server.sh` kills the user account's server, whichever deployment's it is, with whatever it is serving, and returns once it is dead. A run still going starts another when it next sends a request.
+
+A user account runs one server at a time: two resident models is a state a machine does not recover from. The server is its deployment's: it runs that deployment's code and Python environment, serves only its runs, each on what its own card says, and refuses a run with other server settings (`SERVER_ENV`). A run from another deployment in the account is refused while it is up, with how to stop it. The server reads some of its code only as it needs it, such as a model's code at its first load, so once the deployment's code, packages or Python change under it, it refuses every request and says to stop it: stop it before you update. The server does not start with the sysctl unset. A run whose server cannot start is refused with the end of what it logged.
 
 The sysctl is the ceiling on the memory MLX wires. MLX wires what it allocates up to it, so it is a cap and never a reservation; the OS cannot reclaim the wired portion while the GPU works, and gets it back once the GPU idles.
 
-The server answers only for the model it booted, at `/v1/chat/completions`, `/v1/models`, `/health` and `/locus/release`. Any other model or route is refused, and so is a request setting an option it doesn't support; the refusal says why.
+The server listens on a Unix socket, `data/mlx/socket` under the deployment root. That directory, which only its owner can open, also holds the server's logs. The lock that keeps an account to one server is `.cache/locus/mlx-server.lock` in the account's home folder. Don't delete either, or anything in the directory, while a server runs. A run is refused when the socket's path is longer than macOS allows (103 bytes). The server answers only Locus's own requests, at `/v1/chat/completions`, `/health` and `/locus/release`. Each chat request carries its card's settings in a header, `x-locus-settings`, and is served on them. Any other route is refused, and so is a chat request without its settings or setting an option the server doesn't support; the refusal says why.
 
 Liveness and footprint come from `GET /health`, which carries the live memory snapshot — never from `ps`: a resident model's memory is wired and compressed out of the process's resident set, so RSS reads a fraction of the true size.
 
+```sh
+curl --unix-socket data/mlx/socket http://locus/health
+```
+
 `locus analyze` runs against this server whenever its model is a local card — the deployment's default when the roster card marked `default = true` is local (the change-deployment skill carries the choice), or a local card an invocation names with `--model`.
 
-To probe the running server directly — check it answers, try a prompt, watch a schema come back:
+To probe a model directly — check it loads and answers, try a prompt, watch a schema come back:
 
 ```sh
-uv run locus-mlx-chat --prompt "what is in /abs/path/image.png?"
-uv run locus-mlx-chat --prompt "count the vowels in banana" \
+uv run locus-mlx-chat --model <card name> --prompt "what is in /abs/path/image.png?"
+uv run locus-mlx-chat --model <card name> --prompt "count the vowels in banana" \
     --json-schema '{"type":"object","properties":{"vowels":{"type":"integer"}}}'
-uv run locus-mlx-chat --prompt "say hello" --verbose   # the whole body: usage, timings
+uv run locus-mlx-chat --model <card name> --prompt "say hello" --verbose   # the whole body: usage, timings
 ```
 
 One prompt, one reply, exit. An image path anywhere in the prompt is sent as an image. It sends no sampling values, so what comes back is raw upstream behavior, not what the cards ask for.
 
-Stop with `scripts/stop-server.sh`, which verifies process death: a free port does not mean the model is unloaded — in-flight generation can hold tens of GiB wired for minutes after the listener closes.
-
-**Out of memory kills the server.** A request whose forward pass needs more than the dial does not error; Metal fails the command buffer and the process dies — the analysis's stream closes with no result, its log stops at its last phase line, and `data/mlx/serve.log` ends in `[METAL] Command buffer execution failed: Insufficient Memory` from the generation thread.
+**Out of memory fails the request.** When a request's forward pass needs more than the dial, Metal fails its command buffer. The analysis fails with Metal's error (`[METAL] Command buffer execution failed: Insufficient Memory`), and the server goes on to the next request.
 Nothing on the server or in `locus analyze` predicts it (§ Throughput, caching, concurrency).
-Recover by rebooting (`scripts/stop-server.sh`, then `scripts/start-server.sh`), and then cut what was sent — fewer slices, a wider `--screenshot-interval`, a route-boundary piece — or lower the headroom in the card's file so the context the card admits is one this dial serves. A window that still dies after the cuts an operator's question can bear is a model that does not fit this machine.
+Cut what was sent — fewer slices, a wider `--screenshot-interval`, a route-boundary piece — or lower the headroom in the card's file so the context the card admits is one this dial serves. A window that still fails after the cuts an operator's question can bear is a model that does not fit this machine.
+
+**An error mlx-vlm doesn't catch ends the server**, and every request it has fails with a connection error; `data/mlx/serve.log` says `the GPU thread died`, and why. The next run or request starts another server.
 
 **Thermals are the operator's, like the dial.** A heavy window is minutes of saturated GPU, and a long unattended run is many back to back. This layer ships no fan or thermal management. If you run unattended, put your own GPU-temp-driven fan control in front of these runs (restored to auto on exit); throttling shows up in the per-request telemetry.
 
@@ -117,30 +125,30 @@ Recover by rebooting (`scripts/stop-server.sh`, then `scripts/start-server.sh`),
 
 **Where the time goes.** A call to the server is an embed step, which builds the prompt's embeddings and encodes its images, then the prefill, then the decode. The call's `meta.json` carries each one's milliseconds in its usage, under `timings` (`embed_ms`, `prompt_ms`, `predicted_ms`), with the prefill's and the decode's token rates. Budget heavy windows from your own deployment's timings: the prefill slows as context grows, and the embed step grows with the screenshots it has to encode.
 
-**What a later turn costs.** The server keeps each image it encodes, up to one context of image tokens, and holds one analysis's conversation between its turns, so a pull or repair turn usually encodes and prefills only what it adds. If another request was served in between, that turn prefills the whole conversation again. `prompt_tokens_details.cached_tokens` in the call's usage says how much was reused. A held conversation stays in memory until its analysis ends or another request is served.
+**What a later turn costs.** The server keeps each image it encodes, up to one context of image tokens, and holds one analysis's conversation between its turns, so a pull or repair turn usually encodes and prefills only what it adds. If another request was served in between, that turn prefills the whole conversation again, and if another model was, it encodes every image again too. `prompt_tokens_details.cached_tokens` in the call's usage says how much was reused. A held conversation stays in memory until its analysis ends or another request is served.
 
-**One request at a time.** Send requests freely: the server serves one at a time, first come, first served, with no cap on the line. After a turn that leaves its conversation held, it keeps the GPU for that analysis's next turn, for at most as long as its prefills took, or until the analysis ends. Analyses running at once therefore usually run one after another, and one that never sends its next turn holds up the line for at most that long. When a caller disconnects, the next request still waits until the GPU has let go of theirs. Serving two requests at once would cost more than it returns. While an analysis waits it holds no browser, only the model's processor and tokenizer, which analyses run from one script share.
+**One request at a time.** Send requests freely, for any of the local models: the server serves one at a time, first come, first served, with no cap on the line, and swaps models whenever the next request names another. Every swap reads a whole model from disk, so run one model's analyses before another's; `data/mlx/serve.log` gives each load's seconds. After a turn that leaves its conversation held, it keeps the GPU for that analysis's next turn, for at most as long as its prefills took, or until the analysis ends. Analyses running at once therefore usually run one after another, and one that never sends its next turn holds up the line for at most that long. When a caller disconnects, the next request still waits until the GPU has let go of theirs. Serving two requests at once would cost more than it returns. While an analysis waits it holds no browser, only the model's processor and tokenizer, which analyses run from one script share.
 
 **Memory.** Whether a request fits is never checked. Its peak can't be projected from its tokens, from any config, or from other requests' peaks. The only gates are on context: pricing before the send, and the server's own check. `timings.peak_memory` (in 10⁹ bytes) is that request's own peak, counting only what mlx has live: the weights, the conversation's cache, the kept images and the request's working memory. It leaves out mlx's buffer cache and the machine's wired memory, which `data/mlx/memory.jsonl` records through every request.
 
 **What to read when something is slow or wrong:**
 
 - The analysis's `analysis.log` says which phase it's in (waiting for admission, prefilling, generating) and the server's id for the request, which its `meta.json` carries as `server_request`.
-- `data/mlx/serve.log` has a line per request under that id: its time from admission to the end of its response, its embed step, how many of its images were encoded, and its memory. That time also covers tokenizing the request and loading its images. mlx-vlm's own lines use a different id: its `Prefill completed` and `Decode completed` lines give each one's `elapsed`, but its `Prefill started` line comes before the embed step, so don't time a prefill from it. The log also names each conversation held or reused, and each tool call the server repaired or couldn't read. A call it couldn't read is left out of the reply. At boot, the log warns when Gemma 4 will decode through mlx's own kernel, which is slower at long context.
-- `data/mlx/memory.jsonl` has the memory readings through each request, under the same id.
+- `data/mlx/serve.log` has a line per request under that id: its time from admission to the end of its response, its embed step, how many of its images were encoded, and its memory. That time also covers tokenizing the request and loading its images. mlx-vlm's own lines use a different id: its `Prefill completed` and `Decode completed` lines give each one's `elapsed`, but its `Prefill started` line comes before the embed step, so don't time a prefill from it. The log also names each model loaded, each conversation held or reused, and each tool call the server repaired or couldn't read. A call it couldn't read is left out of the reply. As a Gemma 4 model loads, the log warns when it will decode through mlx's own kernel, which is slower at long context.
+- `data/mlx/memory.jsonl` has the memory readings through each request, under the same id. It and `serve.log` each roll once full and keep one earlier log beside it, with `.1` added to its name.
 - `data/mlx/rendered_prompt.txt` is the latest request's prompt exactly as its template rendered it, so you can see where each part and image landed.
-- `GET /health` gives the live memory snapshot and, under `admission`, the request being served, how many are waiting, which analysis the GPU is kept for and for how long, and the conversation it's holding.
+- `GET /health` gives the loaded model, the live memory snapshot and, under `admission`, the request being served, how many are waiting, which analysis the GPU is kept for and for how long, and the conversation it's holding.
 
 ### Configuration
 
-Each local card states the model and every sampling value analysis sends. The server takes the model it loads, its context, its address and its thinking markers from the same card, so what it serves is what analysis requests and prices; an edit to those takes effect at its next boot. `model` is a Hub repo id or a local directory, a relative one resolved against the deployment root. To serve something else, add a card.
+Each local card states the model and every sampling value analysis sends. Every request also carries what its card says of how the model is loaded: its family, its context and its thinking markers. The server loads the model on exactly that and reads no card itself, so what it serves is what analysis requested and priced. An edit to a card takes effect at the next run; one already going is served on the card it read. A changed family, context or thinking markers loads the model again. `model` is a Hub repo id or a local directory, a relative one resolved against the deployment root. To serve something else, add a card.
 
-The server's own settings, the same for every model, are `SERVER_ENV` in `src/locus/analysis/mlx/serve.py`. The server refuses to boot when the shell sets an mlx-vlm setting that changes token counts and the server doesn't set it itself, because every price would be wrong: unset it.
+The server's own settings, the same for every model, are `SERVER_ENV` in `src/locus/analysis/mlx/serve.py`. The server and the count both clear any other mlx-vlm setting that changes token counts, so one set in the shell changes neither.
 
-Locus patches mlx-vlm at boot, and pins the mlx-vlm code its patches and its token counts depend on. When an upgrade changes that code, the server refuses to boot or a local card refuses to be priced, naming what changed and what to check again. `serve.py`'s docstring lists the patches and where each one is explained.
+Locus patches mlx-vlm as the server starts and as a Gemma 4 model loads, and pins the mlx-vlm code its patches and its token counts depend on. When an upgrade changes that code, the server refuses to start, a model refuses to load or a local card refuses to be priced, naming what changed and what to check again. `serve.py`'s docstring lists the patches and where each one is explained.
 
 ## Tests
 
 `uv run pytest` from `analysis/` runs the hermetic suites, by kind in `tests/unit/`, `tests/integration/` and `tests/functional/`. `tests/unit/mlx/` covers the server layer offline, and is collected only when the `mlx` extra is installed.
 
-The tests that need the running model server are in `model_server_tests/`, which the default run leaves out; `uv run pytest model_server_tests` runs them, **free**, the analysis engine end to end among them. They run against whichever local model the server holds; a test of one family's behavior runs only while the server holds that family.
+The tests that need the model server are in `model_server_tests/`, which the default run leaves out; `uv run pytest model_server_tests --card <card name>` runs them on that local card, **free**, the analysis engine end to end among them, starting the server as any run does. A test of one family's behavior runs only on a card of that family.

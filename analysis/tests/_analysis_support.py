@@ -39,7 +39,6 @@ def card_roster(
 # A valid whole card of each client, for a test to override the one field it is about (card_body).
 LOCAL_CARD = {
     "conversation": "openai-compatible",
-    "base_url": "http://127.0.0.1:9/v1",
     "family": "qwen3",
     "image_tokens": {"activity_screenshots": 600, "pulled_screenshots": 1200},
     "thinking_budget": 1,
@@ -343,6 +342,35 @@ def shipped_card_roster(monkeypatch):
     from locus.analysis.model import cards
 
     monkeypatch.setattr(cards, "cards_dir", lambda: REPO / "config" / "cards")
+
+
+# Python that has the process that runs it take {deployment!r} for the deployment its code is in,
+# with every file of the server's under it, and {lock!r} for the account's lock. A test's processes
+# run it first: the lock is found from the user's account and the deployment from Locus's own
+# source, which no environment a test sets can move.
+RELOCATING = """
+from pathlib import Path as _Path
+from locus.analysis.mlx import paths as _paths
+_paths.deployment = lambda: _Path({deployment!r})
+_paths.LOCK = _Path({lock!r})
+"""
+
+
+def relocating(deployment: Path, lock: Path) -> str:
+    return RELOCATING.format(deployment=str(deployment), lock=str(lock))
+
+
+@pytest.fixture(autouse=True)
+def no_local_server(monkeypatch, tmp_path_factory):
+    """No test starts a local server, asks whether one is up, or touches the server's files: a run or a call on a local card finds it up and says nothing of it, and the server's files and the lock are in a directory of the test's own. test_lifecycle.py starts stand-ins, in processes of their own."""
+    from locus.analysis.mlx import lifecycle, paths
+
+    directory = tmp_path_factory.mktemp("mlx-server")
+    monkeypatch.setattr(paths, "deployment", lambda: directory / "deployment")
+    monkeypatch.setattr(paths, "LOCK", directory / "lock")
+    monkeypatch.setattr(lifecycle, "up", lambda: None)
+    monkeypatch.setattr(lifecycle, "still_up", lambda: None)
+    monkeypatch.setattr(lifecycle, "remind_at_exit", lambda: None)
 
 
 @pytest.fixture(autouse=True)

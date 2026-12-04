@@ -2,6 +2,8 @@
 
 Client and server share a filesystem: images travel as plain absolute paths and the server reads them from disk, so request size never bounds visual context. Contracts with the locus-mlx server (upstream mlx-vlm behind a thin operational layer), preserved exactly:
 
+- before each request the server is up (mlx/lifecycle.py), and it loads the model the request names, on the settings the request carries from this conversation's card (`x-locus-settings`, mlx/serve.py carried), when it serves it, so no caller starts a server, loads a model, or orders its requests by model;
+- each request is sent once, with the client's own retries off: one whose model did not load, or that ran out of memory, would take as long again and most likely fail the same way. What the server answers instead of a reply, or streams in the middle of one (_chunks), is raised in its own words: the SDK's own message leaves out all but a `message` field, which neither this server nor upstream sends;
 - consecutive user text/images merge into one user message (the chat template expects a single interleaved user turn), sent as its text concatenated when it holds no image, and a tool's reply is one tool message: its text alone, or its text and images interleaved in order (the bundled server carries a tool message's images to the template, mlx/chat_turns.py);
 - the conversation only ever grows: every part is appended ahead of the call that sends it and stays, so each request's token sequence extends the last one's rather than rewriting its middle — the shape the bundled server's held conversation reuses on (mlx/held_turns.py);
 - the calls inside `held()` carry one lease id (`x-locus-lease`), minted for the block, so the bundled server holds the conversation's cache between them, and the block's exit releases it (`POST /locus/release`) however the block ends, once a request has carried it;
@@ -42,6 +44,19 @@ def _json_schema_format(schema: Any) -> dict:
     }
 
 
+def _chunks(stream):
+    """The stream's chunks, or RuntimeError with the server's error when it sends one. The SDK raises a streamed error itself, under a generic message unless the error is an object with a `message`; mlx-vlm's is a plain string, which the SDK keeps only as the exception's `body`. A connection that breaks is the SDK's own error, raised as it is."""
+    from openai import APIConnectionError, APIError
+
+    try:
+        yield from stream
+    except APIConnectionError:
+        raise
+    except APIError as error:
+        said = error.body if isinstance(error.body, str) else error.message
+        raise RuntimeError(f"server error mid-stream: {said}") from error
+
+
 class OpenAICompatConversation(Conversation):
     def __init__(
         self,
@@ -49,19 +64,12 @@ class OpenAICompatConversation(Conversation):
         *,
         card: LocalCard,
         record_dir: str | Path,
-        base_url: str | None = None,
         timeout: float | None = None,
         dry_run: bool = False,
     ):
-        from openai import OpenAI
-
         super().__init__(record_dir, system_prompt)
-        # The card owns the endpoint — the same base_url the bundled server binds at boot.
-        # An explicit base_url is only for a caller that intentionally redirects (tests).
-        if base_url is None:
-            base_url = card.base_url
-        self.client = OpenAI(base_url=base_url, api_key="unused", timeout=timeout)
-        self.base_url = base_url
+        self.client = openai_client(timeout)
+        self.card = card
         self.model = card.model
         self.thinking_budget = card.thinking_budget
         self.max_tokens = card.max_tokens
@@ -89,7 +97,7 @@ class OpenAICompatConversation(Conversation):
         finally:
             lease, self._lease = self._lease, None
             if self._lease_sent:
-                release_lease(self.base_url, lease)
+                release_lease(lease)
 
     def _user_parts(self) -> list[dict]:
         if self.contents and self.contents[-1]["role"] == "user":
@@ -274,6 +282,8 @@ class OpenAICompatConversation(Conversation):
         response_schema: Any = None,
         tools: list | None = None,
     ) -> Response:
+        from openai import APIStatusError
+
         from .protocol import ToolCall
 
         if not self.contents:
@@ -293,20 +303,31 @@ class OpenAICompatConversation(Conversation):
         usage_metadata: dict = {}
 
         # The phases the wire makes visible: the response headers arrive once the server has
-        # admitted the request (mlx/serve.py holds the headers until then), and the
-        # first delta is the first generated token — prefill over.
+        # admitted the request and loaded its model (mlx/serve.py holds the headers until
+        # then), and the first delta is the first generated token — prefill over.
         self.progress = {
             "phase": "waiting",
-            "line": "waiting for the server's admission",
+            "line": "waiting for the server's admission and its model's load",
         }
-        # with_raw_response for the headers: x-locus-request, the server's telemetry id.
-        self._lease_sent = self._lease_sent or self._lease is not None
-        raw = self.client.chat.completions.with_raw_response.create(
-            stream=True,
-            stream_options={"include_usage": True},
-            extra_headers={"x-locus-lease": self._lease} if self._lease else None,
-            **params,
-        )
+        from ..mlx import lifecycle, serve
+
+        lifecycle.up()
+        headers = serve.carried(self.card)
+        if self._lease:
+            headers["x-locus-lease"] = self._lease
+            self._lease_sent = True
+        try:
+            # with_raw_response for the headers: x-locus-request, the server's telemetry id.
+            raw = self.client.chat.completions.with_raw_response.create(
+                stream=True,
+                stream_options={"include_usage": True},
+                extra_headers=headers,
+                **params,
+            )
+        except APIStatusError as error:
+            raise RuntimeError(
+                f"the server answered {error.status_code}: {error.response.text}"
+            ) from error
         server_request = raw.headers.get("x-locus-request")
         self.progress = {
             "phase": "prefilling",
@@ -316,10 +337,7 @@ class OpenAICompatConversation(Conversation):
         deltas = 0
         stream = raw.parse()
         with stream:
-            for chunk in stream:
-                error = (chunk.model_extra or {}).get("error")
-                if error:
-                    raise RuntimeError(f"server error mid-stream: {error}")
+            for chunk in _chunks(stream):
                 if chunk.usage is not None:
                     usage_metadata = chunk.usage.model_dump(exclude_none=True)
                     timings = (chunk.model_extra or {}).get("timings")
@@ -428,12 +446,11 @@ class OpenAICompatConversation(Conversation):
         return line
 
     def _server_admission(self) -> dict | None:
-        return server_admission(self.base_url)
+        return server_admission()
 
     def _config_manifest(self) -> dict:
         return {
             "model": self.model,
-            "base_url": self.base_url,
             "enable_thinking": True,
             "thinking_budget": self.thinking_budget,
             "max_tokens": self.max_tokens,
@@ -451,46 +468,67 @@ class OpenAICompatConversation(Conversation):
         return "stream"
 
 
-def release_lease(base_url: str, lease: str) -> None:
-    """Release a held conversation's lease at the card's server. The release changes nothing the analysis wrote, and a server that missed it frees the GPU itself once the reservation lapses, so a failure is said into the run's log and the run goes on to its end."""
-    from urllib.error import HTTPError, URLError
-    from urllib.request import Request, urlopen
+# The local server's URL. The host is only a name: every request goes over its socket (http_client).
+SERVER = "http://locus"
 
-    url = base_url.rstrip("/").removesuffix("/v1") + "/locus/release"
-    request = Request(
-        url,
-        data=json.dumps({"lease": lease}).encode(),
-        headers={"content-type": "application/json"},
-        method="POST",
+
+def http_client(timeout: float | None):
+    """An HTTP client of the local server: every request it makes goes over the server's socket (mlx/paths.py), whatever proxy the environment configures."""
+    import httpx2
+
+    from ..mlx.paths import socket_path
+
+    return httpx2.Client(
+        base_url=SERVER,
+        timeout=timeout,
+        transport=httpx2.HTTPTransport(uds=str(socket_path())),
     )
+
+
+def openai_client(timeout: float | None):
+    """The OpenAI client of the local server, over http_client, which sends each request once."""
+    from openai import OpenAI
+
+    return OpenAI(
+        base_url=f"{SERVER}/v1",
+        api_key="unused",
+        timeout=timeout,
+        max_retries=0,
+        http_client=http_client(timeout),
+    )
+
+
+def release_lease(lease: str) -> None:
+    """Release a held conversation's lease at the local server. The release changes nothing the analysis wrote, and a server that missed it frees the GPU itself once the reservation lapses, so a failure is said into the run's log and the run goes on to its end."""
+    import httpx2
+
     try:
-        with urlopen(request, timeout=10):
+        with http_client(timeout=10) as client:
+            answer = client.post("/locus/release", json={"lease": lease})
+        if answer.is_success:
             return
-    except HTTPError as error:
-        failed = f"refused it: {error.code} {error.read().decode(errors='replace')}"
-    except (URLError, OSError) as error:
+        failed = f"refused it: {answer.status_code} {answer.text}"
+    except httpx2.HTTPError as error:
         failed = f"did not answer it ({error})"
     say(
-        f"releasing lease {lease}: the server at {base_url} {failed}. If it holds the "
+        f"releasing lease {lease}: the local server {failed}. If it holds the "
         f"conversation, it keeps the GPU for the conversation's next turn until the "
         f"reservation lapses (/health's admission.reserved says how long)."
     )
 
 
-def server_health(base_url: str) -> dict | None:
-    """The server's /health right now — among it `loaded_model`, the repo it serves, and `admission` (`running`, `waiting`, and `reserved` while the GPU is reserved for a held conversation's next turn) — or None when nothing answers at the card's base_url: no server, or one still loading its weights."""
-    from urllib.error import URLError
-    from urllib.request import urlopen
+def server_health() -> dict | None:
+    """The local server's /health right now — among it `loaded_model`, the model it has loaded, or None, and `admission` (`running`, `waiting`, and `reserved` while the GPU is reserved for a held conversation's next turn) — or None when it does not answer."""
+    import httpx2
 
-    health = base_url.rstrip("/").removesuffix("/v1") + "/health"
     try:
-        with urlopen(health, timeout=2) as response:
-            return json.load(response)
-    except (URLError, OSError, ValueError):
+        with http_client(timeout=2) as client:
+            return client.get("/health").raise_for_status().json()
+    except (httpx2.HTTPError, ValueError):
         return None
 
 
-def server_admission(base_url: str) -> dict | None:
+def server_admission() -> dict | None:
     """The server's admission state right now, its /health `admission` block, or None when nothing answers (server_health)."""
-    health = server_health(base_url)
-    return None if health is None else health.get("admission")
+    health = server_health()
+    return None if health is None else health["admission"]

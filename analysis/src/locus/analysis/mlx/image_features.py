@@ -1,14 +1,14 @@
 """Each image of a request is encoded alone, and an image the server has already encoded is not encoded again.
 
-Upstream encodes a request's entire vision batch as one graph: qwen3_vl's get_input_embeddings hands every image's patches to VisionModel.__call__ in a single call, so the encode's command buffer grows with the request's total pixels, and past the machine's wired headroom it fails as an uncatchable Metal command-buffer OOM that kills the server process. Its feature cache keys a request's whole image set, so a conversation's next turn, which sends the same images and a few more, encodes every one of them again.
+Upstream encodes a request's entire vision batch as one graph: qwen3_vl's get_input_embeddings hands every image's patches to VisionModel.__call__ in a single call, so the encode's command buffer grows with the request's total pixels, and past the machine's wired headroom Metal fails it, and the request with it. Its feature cache keys a request's whole image set, so a conversation's next turn, which sends the same images and a few more, encodes every one of them again.
 
-Here an image is encoded by itself: upstream's own __call__ over that image's patch rows and grid row, materialized, the allocator's cache released, before the next image starts. One image is the smallest encode there is, so its transient is the floor of the peak. Encoded alone, an image's features are a fixed fact about that image — the same input through the same computation, whatever else the request carries — so they are kept (KeptFeatures) under a hash of everything its encode read (image_key), and a request takes each of its images from the kept set or encodes it, in order, through one loop (KeptFeatures.of). What the server served before decides only whether a lookup hits, never what a hit returns, so every conversation shares the one set: a conversation's next turn encodes only the images it adds, and another analysis running between its turns changes nothing it is handed.
+Here an image is encoded by itself: upstream's own __call__ over that image's patch rows and grid row, materialized, the allocator's cache released, before the next image starts. One image is the smallest encode there is, so its transient is the floor of the peak. Encoded alone, an image's features are a fixed fact about that image — the same input through the same computation, whatever else the request carries — so they are kept (KeptFeatures) under a hash of everything its encode read (image_key), and a request takes each of its images from the kept set or encodes it, in order, through one loop (KeptFeatures.of). What the server served before decides only whether a lookup hits, never what a hit returns, so every conversation on the loaded model shares the one set, which starts empty with each model's load: a conversation's next turn encodes only the images it adds, and another analysis running between its turns changes nothing it is handed.
 
 The kept set holds at most one context of image tokens, the least recently used image leaving first. The bound follows the model and not a fixed size, because a fixed size is a lot on one machine and little for another model: a machine that serves this model at this context already holds that context's KV, beside which one context of image features is small. It is also the floor: no request carries more image tokens than the context, so an analysis's own images always fit and its next turn finds them. More would matter only to analyses running at once whose images together overflow one context, and would hold their features live beside the weights and the KV cache while the requests are at their largest and memory at its tightest (4 KiB per image token for Qwen3.6-35B-A3B, 1 GiB for a full 262,144-token context; 2.25 KiB and 0.6 GiB for Gemma 4 26B-A4B). Past the bound those analyses encode an evicted image again, which costs time and changes nothing they are handed.
 
 An image alone encodes to what upstream's batch gives for it, to float rounding, because the pinned upstream source encodes every image independently: patch embedding, position-embedding interpolation, and the mergers are per-image (or per-token) operations concatenated across the batch; attention splits q/k/v at cu_seqlens and runs SDPA per image segment, so no information crosses image boundaries; and the rotary frequency table's rows are position-indexed values independent of the batch-max table height. An image's patch rows are sliced at offsets computed from grid_thw: mlx-vlm's own image processor (Qwen3VLImageProcessor) emits both, t*h*w rows per image in grid order, and upstream's encoder splits the rows by that same grid.
 
-That independence is a property of the exact upstream source, so the patch is keyed to it: when the installed mlx-vlm's VisionModel.__call__ no longer hashes to the pinned version, the server refuses to boot (patching.py owns that policy). qwen3_5 and qwen3_5_moe inherit __call__ from qwen3_vl's VisionModel, so the one patch point covers the dense and MoE models alike. Gemma 4's encoder has its own patch over a kept set of its own (gemma4.py). Upstream's whole-set cache is kept out of the embed step (serve.install_embed_step), so this is the one place a request's image features come from.
+That independence is a property of the exact upstream source, so the patch is keyed to it: when the installed mlx-vlm's VisionModel.__call__ no longer hashes to the pinned version, the server refuses to boot (patching.py owns that policy). qwen3_5 and qwen3_5_moe inherit __call__ from qwen3_vl's VisionModel, so the one patch point covers the dense and MoE models alike. Gemma 4's encoder has its own patch (gemma4.py), over the same kept set. Upstream's whole-set cache is kept out of the embed step (serve.install_embed_step), so this is the one place a request's image features come from.
 """
 
 import hashlib
@@ -42,9 +42,12 @@ def image_key(*inputs) -> bytes:
 
 
 class KeptFeatures:
-    """Encoded images by image_key, least recently used first, holding at most `bound` image tokens."""
+    """Encoded images by image_key, least recently used first, holding at most `bound` image tokens. They are the loaded model's: a key says nothing of the model that encoded the image, so a model's load empties the set (reset)."""
 
     def __init__(self, bound: int):
+        self.reset(bound)
+
+    def reset(self, bound: int) -> None:
         self.bound = bound
         self.tokens = 0
         self._kept: OrderedDict[bytes, tuple] = OrderedDict()
@@ -73,8 +76,8 @@ class KeptFeatures:
         return out
 
 
-def install_image_features(bound: int) -> None:
-    """Replace qwen3_vl VisionModel.__call__ with the equivalent that encodes each image alone and keeps what it encodes, up to `bound` image tokens. On upstream source drift it refuses to boot (patching.py owns that policy)."""
+def install_image_features(kept: KeptFeatures) -> None:
+    """Replace qwen3_vl VisionModel.__call__ with the equivalent that encodes each image alone and keeps what it encodes in `kept`. On upstream source drift it refuses to boot (patching.py owns that policy)."""
     from mlx_vlm.models.qwen3_vl.vision import VisionModel
 
     from .patching import expect_source
@@ -93,7 +96,6 @@ def install_image_features(bound: int) -> None:
     import mlx.core as mx
 
     original = VisionModel.__call__
-    kept = KeptFeatures(bound)
 
     def per_image(self, hidden_states, grid_thw, **kwargs):
         if grid_thw is None:

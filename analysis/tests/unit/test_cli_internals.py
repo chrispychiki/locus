@@ -326,43 +326,42 @@ def test_a_run_told_to_stop_leaves_a_last_word(capsys, tmp_path):
 
 
 def test_a_local_price_states_the_servers_admission(monkeypatch, tmp_path):
-    """A local card's price report says how many requests its server has running and waiting when it serves the card's model, what it serves instead when it serves another, or that no server answers; a paid card's says none of it."""
+    """A local card's price report says how many requests the local server has running and waiting, whichever model it has loaded, that it is up when it is too busy to say, that a run starts it, or that a run is refused while another deployment's server is up; a paid card's says none of it."""
     from locus.analysis.analyses import _local_server
+    from locus.analysis.mlx import lifecycle
     from locus.analysis.model import openai_compat
 
     card_roster(
         monkeypatch,
         tmp_path,
         {
-            "local": card_body(LOCAL_CARD, model="m", base_url="http://h:80/v1"),
+            "local": card_body(LOCAL_CARD, model="m"),
             "paid": card_body(GEMINI_CARD, model="g"),
         },
     )
-
-    def serving(model):
-        health = {"loaded_model": model, "admission": {"running": 1, "waiting": 3}}
-        monkeypatch.setattr(openai_compat, "server_health", lambda base_url: health)
-
-    serving("m")
+    health = {"loaded_model": "other", "admission": {"running": 1, "waiting": 3}}
+    monkeypatch.setattr(openai_compat, "server_health", lambda: health)
     assert _local_server("paid") is None
 
     server = _local_server("local")
-    assert server["ready"] and server["admission"] == {"running": 1, "waiting": 3}
+    assert server["up"] and server["admission"] == {"running": 1, "waiting": 3}
+    assert server["loaded_model"] == "other"
     assert server["line"] == (
-        "; the server has 1 running, 3 waiting, served one at a time"
+        "; the local server has 1 running, 3 waiting, served one at a time"
     )
 
-    serving("other")
+    monkeypatch.setattr(openai_compat, "server_health", lambda: None)
     server = _local_server("local")
-    assert not server["ready"]
-    assert server["line"] == (
-        "; the server at http://h:80/v1 serves other, not this card's m — a run needs "
-        "this card's server"
-    )
+    assert not server["up"] and server["loaded_model"] is None
+    assert server["line"] == "; the local server is not up: a run starts it"
 
-    monkeypatch.setattr(openai_compat, "server_health", lambda base_url: None)
+    # Up, and too busy to answer /health in time.
+    monkeypatch.setattr(lifecycle, "holder", lambda: 4242)
     server = _local_server("local")
-    assert not server["ready"]
-    assert server["line"] == (
-        "; no server answers at http://h:80/v1 — a run needs one serving"
-    )
+    assert server["up"] and server["loaded_model"] is None
+    assert server["line"] == "; the local server is up and did not say how busy it is"
+
+    monkeypatch.setattr(lifecycle, "elsewhere", lambda: "another deployment's is up")
+    server = _local_server("local")
+    assert not server["up"]
+    assert server["line"] == "; a run is refused: another deployment's is up"

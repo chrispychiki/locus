@@ -1,5 +1,4 @@
 import json
-import socket
 import time
 from pathlib import Path
 
@@ -73,7 +72,7 @@ def test_factory_dispatch(tmp_path):
 
 
 def test_the_card_names_its_client(tmp_path, monkeypatch):
-    """A card's `conversation` declaration is the only thing that routes: a card named gemini-anything that names openai-compatible reaches that client at its base_url, and a card named qwen-anything that names gemini is Gemini's. A card naming a client no card type names, or none, refuses every read of the roster, naming the clients there are."""
+    """A card's `conversation` declaration is the only thing that routes: a card named gemini-anything that names openai-compatible reaches that client, and a card named qwen-anything that names gemini is Gemini's. A card naming a client no card type names, or none, refuses every read of the roster, naming the clients there are."""
     from locus.analysis.model import cards
 
     card_roster(
@@ -92,7 +91,6 @@ def test_the_card_names_its_client(tmp_path, monkeypatch):
         "gemini-styled-local", "sys", record_dir=tmp_path / "record"
     )
     assert isinstance(conversation, OpenAICompatConversation)
-    assert conversation.base_url == "http://127.0.0.1:9/v1"
     from locus.analysis.model.gemini import GeminiConversation
 
     assert isinstance(
@@ -517,7 +515,7 @@ def test_an_image_is_sent_and_priced_as_the_file_is(tmp_path):
 
 
 def test_a_relative_model_directory_is_the_deployment_roots(tmp_path, monkeypatch):
-    """A card naming a local directory by relative path names it under the deployment root its roster lives in, whatever the working directory — the one reading the server boots from and the count resolves by; a name no directory answers to is a Hub repo id, as upstream reads it."""
+    """A card naming a local directory by relative path names it under the deployment root its roster lives in, whatever the working directory — the one reading a request names to the server and the count resolves by; a name no directory answers to is a Hub repo id, as upstream reads it."""
     from locus.analysis.model import cards
 
     root = tmp_path / "deployment"
@@ -526,7 +524,6 @@ def test_a_relative_model_directory_is_the_deployment_roots(tmp_path, monkeypatc
     roster.mkdir(parents=True)
     body = (
         'conversation = "openai-compatible"\n'
-        'base_url = "http://127.0.0.1:9/v1"\n'
         'family = "qwen3"\n'
         "image_tokens = { activity_screenshots = 600, pulled_screenshots = 1200 }\n"
         "thinking_budget = 1\nmax_tokens = 2\ncontext_tokens = 1000\nheadroom = 0.8\n"
@@ -545,34 +542,6 @@ def test_a_relative_model_directory_is_the_deployment_roots(tmp_path, monkeypatc
     (roster / "again.toml").write_text(f'model = "{local}"\n{body}')
     with pytest.raises(Refused, match="same model"):
         local_card("local")
-
-
-def test_every_local_card_names_one_server_address(tmp_path, monkeypatch):
-    """A machine runs one local server, so the local cards' base_urls name one host and port, the address the server binds and every local card dials. Cards naming two refuse every read of the roster, naming each card's address; a Gemini card names none and is no part of it."""
-    from locus.analysis.model import cards
-
-    card_roster(
-        monkeypatch,
-        tmp_path,
-        {
-            "one": card_body(LOCAL_CARD, base_url="http://127.0.0.1:9/v1"),
-            "same": card_body(LOCAL_CARD, base_url="http://127.0.0.1:9/other"),
-            "paid": card_body(GEMINI_CARD),
-        },
-    )
-    assert local_card("one").bind == local_card("same").bind == ("127.0.0.1", 9)
-
-    card_roster(
-        monkeypatch,
-        tmp_path / "split",
-        {
-            "one": card_body(LOCAL_CARD, base_url="http://127.0.0.1:9/v1"),
-            "other": card_body(LOCAL_CARD, base_url="http://127.0.0.1:10/v1"),
-        },
-    )
-    with pytest.raises(Refused, match="one local server") as split:
-        cards.declared_models()
-    assert "127.0.0.1:9" in str(split.value) and "127.0.0.1:10" in str(split.value)
 
 
 def test_request_within_context_passes_the_wire_boundary(tmp_path):
@@ -722,47 +691,6 @@ CARD_FAULTS = {
         {"image_tokens": {"activity_screenshots": 600}},
         "image_tokens.pulled_screenshots",
     ),
-    "base_url missing": (LOCAL_CARD, {"base_url": None}, "base_url"),
-    "base_url without a port": (
-        LOCAL_CARD,
-        {"base_url": "http://127.0.0.1/v1"},
-        "explicit host and port",
-    ),
-    "base_url with a word for a port": (
-        LOCAL_CARD,
-        {"base_url": "http://127.0.0.1:abc/v1"},
-        "explicit host and port",
-    ),
-    "base_url with a port out of range": (
-        LOCAL_CARD,
-        {"base_url": "http://127.0.0.1:99999/v1"},
-        "explicit host and port",
-    ),
-    "base_url with port 0": (
-        LOCAL_CARD,
-        {"base_url": "http://127.0.0.1:0/v1"},
-        "explicit host and port",
-    ),
-    "base_url not http": (
-        LOCAL_CARD,
-        {"base_url": "ftp://127.0.0.1:9/v1"},
-        "http",
-    ),
-    "base_url over https, which the bundled server does not speak": (
-        LOCAL_CARD,
-        {"base_url": "https://127.0.0.1:9/v1"},
-        "plain http",
-    ),
-    "base_url that does not parse": (
-        LOCAL_CARD,
-        {"base_url": "http://[::1/v1"},
-        "explicit host and port",
-    ),
-    "base_url not a word": (
-        LOCAL_CARD,
-        {"base_url": 5},
-        "base_url: Input should be a valid string",
-    ),
     "thinking_markers one marker": (
         LOCAL_CARD,
         {"thinking_markers": ["<t>"]},
@@ -847,9 +775,6 @@ def test_request_states_full_config_explicitly(tmp_path):
     card = local_card("qwen3.6-35b-a3b-6bit")
     thinking = OpenAICompatConversation(
         "sys", card=card, record_dir=tmp_path / "record"
-    )
-    assert thinking.base_url == card.base_url, (
-        "the conversation dials the card's declared endpoint"
     )
     thinking.add_user_text("q")
     params = thinking._request_params()
@@ -983,7 +908,7 @@ def test_local_stream_reassembles_the_non_streamed_record(tmp_path):
 
 
 def test_local_call_reports_its_phase_as_the_wire_reveals_it(tmp_path):
-    """A caller's pulse reads the conversation's progress while the call blocks: waiting until the server's headers arrive (the server admitted the request), prefilling until the first delta, then generating — with the server's request id on every line after admission, so the run's log joins to the server's."""
+    """A caller's pulse reads the conversation's progress while the call blocks: waiting until the server's headers arrive (the server admitted the request and loaded its model), prefilling until the first delta, then generating — with the server's request id on every line after admission, so the run's log joins to the server's."""
     seen = []
     conversation = _streaming_conversation(
         record_dir=tmp_path / "r",
@@ -1011,7 +936,7 @@ def test_local_call_reports_its_phase_as_the_wire_reveals_it(tmp_path):
 
     conversation.get_response()
 
-    assert seen == ["waiting for the server's admission"]
+    assert seen == ["waiting for the server's admission and its model's load"]
     assert conversation.progress["phase"] == "generating"
     assert conversation.progress["server_request"] == "30fd3652c349"
     assert conversation.progress_line() == (
@@ -1024,7 +949,7 @@ def test_a_waiting_call_reads_the_servers_admission_state(tmp_path, monkeypatch)
     conversation = _streaming_conversation(record_dir=tmp_path / "r", chunks=[])
     conversation.progress = {
         "phase": "waiting",
-        "line": "waiting for the server's admission",
+        "line": "waiting for the server's admission and its model's load",
     }
     monkeypatch.setattr(
         conversation,
@@ -1032,12 +957,12 @@ def test_a_waiting_call_reads_the_servers_admission_state(tmp_path, monkeypatch)
         lambda: {"running": 1, "waiting": 3},
     )
     assert conversation.progress_line() == (
-        "waiting for the server's admission: it is serving 1 request with 3 waiting, one at a time in arrival order"
+        "waiting for the server's admission and its model's load: it is serving 1 request with 3 waiting, one at a time in arrival order"
     )
     monkeypatch.setattr(conversation, "_server_admission", lambda: None)
-    assert conversation.progress_line() == "waiting for the server's admission", (
-        "a server that cannot be read leaves the line as it was"
-    )
+    assert conversation.progress_line() == (
+        "waiting for the server's admission and its model's load"
+    ), "a server that cannot be read leaves the line as it was"
 
 
 def test_local_stream_merges_tool_call_deltas_by_index(tmp_path):
@@ -1665,9 +1590,7 @@ def _leased_conversation(tmp_path, monkeypatch):
             ),
         )
 
-    monkeypatch.setattr(
-        openai_compat, "release_lease", lambda url, lease: released.append(lease)
-    )
+    monkeypatch.setattr(openai_compat, "release_lease", released.append)
     conversation = OpenAICompatConversation(
         "sys", card=_tiny_card(4000), record_dir=tmp_path / "record"
     )
@@ -1705,13 +1628,14 @@ def test_a_held_block_that_sent_nothing_releases_nothing(tmp_path, monkeypatch):
     assert released == []
 
 
-def test_a_release_the_server_misses_is_said_and_raises_nothing(capsys):
+def test_a_release_the_server_misses_is_said_and_raises_nothing(
+    tmp_path, capsys, monkeypatch
+):
+    from locus.analysis.mlx import paths
     from locus.analysis.model.openai_compat import release_lease
 
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    release_lease(f"http://127.0.0.1:{port}/v1", "a-lease")
+    monkeypatch.setattr(paths, "socket_path", lambda: tmp_path / "nothing-listens")
+    release_lease("a-lease")
     said = capsys.readouterr().err
     assert "releasing lease a-lease" in said and "did not answer it" in said
 
@@ -1749,17 +1673,81 @@ def test_wire_anchored_used_prices_the_delta_since_the_response(tmp_path):
     )
 
 
-def test_local_stream_error_event_fails_loud(tmp_path):
-    conversation = _streaming_conversation(
-        record_dir=tmp_path / "r",
-        chunks=[
-            {"choices": [{"index": 0, "delta": {"content": "partial"}}]},
-            {"error": "Metal OOM"},
-        ],
+@pytest.mark.parametrize("error", ["Metal OOM", {"message": "Metal OOM"}])
+def test_local_stream_error_event_fails_loud(tmp_path, error):
+    """The error reaches the caller in the server's words, through the SDK's own decoding, whether it comes as a string, as mlx-vlm sends it, or as an object."""
+    import httpx2
+    from openai import OpenAI
+
+    partial = {"choices": [{"index": 0, "delta": {"content": "partial"}}]}
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in (partial, {"error": error}))
+    answer = httpx2.MockTransport(
+        lambda request: httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, text=body
+        )
+    )
+    conversation = _streaming_conversation(record_dir=tmp_path / "r", chunks=[])
+    conversation.client = OpenAI(
+        base_url="http://server/v1",
+        api_key="unused",
+        http_client=httpx2.Client(transport=answer),
     )
     conversation.add_user_text("q")
     with pytest.raises(RuntimeError, match="server error mid-stream.*Metal OOM"):
         conversation.get_response()
+
+
+def test_a_broken_connection_is_not_said_to_be_the_servers_error(tmp_path):
+    import httpx2
+    from openai import APIConnectionError, OpenAI
+
+    class Broken(httpx2.SyncByteStream):
+        def __iter__(self):
+            yield b'data: {"choices": []}\n\n'
+            raise httpx2.RemoteProtocolError("peer closed connection")
+
+    answer = httpx2.MockTransport(
+        lambda request: httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=Broken()
+        )
+    )
+    conversation = _streaming_conversation(record_dir=tmp_path / "r", chunks=[])
+    conversation.client = OpenAI(
+        base_url="http://server/v1",
+        api_key="unused",
+        http_client=httpx2.Client(transport=answer),
+    )
+    conversation.add_user_text("q")
+    with pytest.raises(APIConnectionError):
+        conversation.get_response()
+
+
+def test_each_local_request_has_the_server_up_first_and_is_sent_once(
+    tmp_path, monkeypatch
+):
+    import httpx2
+    from locus.analysis.mlx import lifecycle
+    from openai import OpenAI
+
+    events = []
+
+    def answer(request):
+        events.append("sent")
+        return httpx2.Response(503, json={"detail": "the model did not load"})
+
+    card = local_card("qwen3.6-35b-a3b-6bit")
+    conversation = OpenAICompatConversation("sys", card=card, record_dir=tmp_path / "r")
+    conversation.client = OpenAI(
+        base_url="http://server/v1",
+        api_key="unused",
+        max_retries=conversation.client.max_retries,
+        http_client=httpx2.Client(transport=httpx2.MockTransport(answer)),
+    )
+    monkeypatch.setattr(lifecycle, "up", lambda: events.append("up"))
+    conversation.add_user_text("q")
+    with pytest.raises(RuntimeError, match="answered 503: .*the model did not load"):
+        conversation.get_response()
+    assert events == ["up", "sent"]
 
 
 def test_local_stream_parses_structured_output_client_side(tmp_path):
@@ -1833,7 +1821,6 @@ def test_persisted_meta_is_the_complete_config_record(tmp_path):
     for key, value in card.sampling.items():
         assert config[key] == value, f"{key} absent from the artifact"
     assert config["model"] == card.model
-    assert config["base_url"] == card.base_url
     assert config["enable_thinking"] is True
     assert config["thinking_budget"] == card.thinking_budget
     assert config["max_tokens"] == card.max_tokens

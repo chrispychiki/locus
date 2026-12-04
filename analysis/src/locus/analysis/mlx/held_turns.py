@@ -2,11 +2,11 @@
 
 An analysis is one conversation over several requests: turn 1, then a pull turn or a repair turn that sends the same conversation with more at its end. Upstream builds every request's cache from nothing, so each turn prefills the whole conversation again. Upstream's own prefix cache serves neither model's turns: it restores part of a stored prompt only when every layer's cache is plain KV, so for Gemma's sliding-window layers and Qwen's recurrent layers it keeps and restores whole-prompt copies, and it restores only a prefix that leaves a text-only suffix, which a pull turn never does.
 
-**The lease.** A client that will send a conversation in several turns names it with a lease id on each request (the `x-locus-lease` header) and releases it when the conversation ends (`POST /locus/release`). After one of its requests runs to the end of its response, the server keeps that request's cache and reserves the GPU for the lease's next turn: admission (serve.AdmissionMiddleware) admits only that lease's requests for as long as the server's prefills spent building the held cache, never longer than a prefill may run at all (Held.seconds). That time is what the held cache saves the next turn; past it, the reservation lapses, the line moves on, and the cache stays only until another request is admitted. A client that never comes back costs the line at most that time, a release ends the reservation at once, and one conversation at most is held: a request of another lease drops it before its embed step, so no request's peak ever carries a second conversation's cache, as large as a whole context's, on top of its own.
+**The lease.** A client that will send a conversation in several turns names it with a lease id on each request (the `x-locus-lease` header) and releases it when the conversation ends (`POST /locus/release`). After one of its requests runs to the end of its response, the server keeps that request's cache and reserves the GPU for the lease's next turn: admission (serve.AdmissionMiddleware) admits only that lease's requests for as long as the server's prefills spent building the held cache, never longer than a prefill may run at all (Held.seconds). That time is what the held cache saves the next turn; past it, the reservation lapses, the line moves on, and the cache stays only until another request is admitted. A client that never comes back costs the line at most that time, a release ends the reservation at once, and one conversation at most is held: a request of another lease, or a swap to another model, drops it before its embed step, so no request's peak ever carries a second conversation's cache, as large as a whole context's, on top of its own.
 
 **What is held.** A request's cache is the prompt's state plus what it generated, and the next turn's prompt shares the conversation as it was sent, never the generation prompt the template appended or the reply as generated (the next render writes the reply in its own form: Gemma's template drops the newlines between a text and a tool call, and renders the generation prompt after a tool reply differently once a reply follows it). So the held conversation ends where this request's prompt ends less its generation prompt: the conversation rendered without one, whose tokens the prompt's must end with. The full-attention layers' plain KV is trimmed back to a held point by cutting its length. A sliding-window layer has overwritten what lay outside its window and a recurrent layer holds one state, so neither can be cut back: their state is snapshotted during the prefill at each held point, the prefill ending a chunk there — a sliding layer's as the window the next chunk reads, a recurrent layer's whole. The points are the conversation's end and, where the family requires each prefill of a held conversation to run at least a minimum (Gemma's prefill step: a full-attention chunk shorter than that materializes its score table against the whole context), the latest point at least that far before the end and outside every image; a turn restores at the latest held point that leaves it the minimum, so every chunk it prefills is a full step.
 
-**Reuse is exact and keyed by content.** A turn is restored only when the lease matches, the new prompt's tokens begin with the held conversation's tokens up to the point restored, and its images begin with the held conversation's images, key for key (image_features.image_key, a hash of everything an image's encode reads): an image's token ids are its placeholder repeated, the same for any image of its size, so the tokens alone cannot tell two images apart. Video and audio are not keyed, so a request carrying either is never held. A request of another lease, or of none, drops the held cache before its embed step; a turn of the lease that does not match drops it once its images are keyed; either prefills cold. The restored turn prefills the rest through upstream's own warm-start path (a PromptProcessingBatch handed the cache and the suffix, the path upstream's prefix cache takes), with every sequence-aligned input sliced as upstream slices it, and the caches at the restore point are those a cold prefill ending a chunk there holds; with the same chunk boundaries the computation is the cold one's. A request prefilled cold ends its chunks elsewhere, so the same request served restored and served cold agree to float rounding, not bit for bit, and a decode at a near-tie can take a different token: which one an analysis's turn gets depends on whether its conversation was still held.
+**Reuse is exact and keyed by content.** A turn is restored only when the lease matches, the new prompt's tokens begin with the held conversation's tokens up to the point restored, and its images begin with the held conversation's images, key for key (image_features.image_key, a hash of everything an image's encode reads): an image's token ids are its placeholder repeated, the same for any image of its size, so the tokens alone cannot tell two images apart. Video and audio are not keyed, so a request carrying either is never held. A request of another lease, or of none, drops the held cache before its embed step, and so does a swap to another model; a turn of the lease that does not match drops it once its images are keyed; either prefills cold. The restored turn prefills the rest through upstream's own warm-start path (a PromptProcessingBatch handed the cache and the suffix, the path upstream's prefix cache takes), with every sequence-aligned input sliced as upstream slices it, and the caches at the restore point are those a cold prefill ending a chunk there holds; with the same chunk boundaries the computation is the cold one's. A request prefilled cold ends its chunks elsewhere, so the same request served restored and served cold agree to float rounding, not bit for bit, and a decode at a near-tie can take a different token: which one an analysis's turn gets depends on whether its conversation was still held.
 
 The server admits one request at a time (serve.AdmissionMiddleware), so one request is resident on the GPU thread at a time, and the turn it belongs to is module state. Every upstream source this rests on is pinned; on drift the server refuses to boot (patching.py).
 """
@@ -161,7 +161,7 @@ _held: Held | None = None
 _in_flight: "weakref.WeakSet[Turn]" = weakref.WeakSet()
 # The turn of the request resident on the GPU thread, or None for a request with no lease.
 _current: Turn | None = None
-# Each held prefill runs at least this many tokens (install_held_turns).
+# Each held prefill of the loaded model runs at least this many tokens (reset).
 _min_suffix = 0
 
 
@@ -204,6 +204,13 @@ def release(lease: str) -> bool:
     mx.clear_cache()
     logger.info(f"lease {lease} released: its held conversation is dropped")
     return True
+
+
+def reset(min_suffix: int) -> None:
+    """Another model is being loaded: drop the held conversation, which was the last one's, and run each held prefill of the new one at least `min_suffix` tokens: for Gemma 4 its prefill step, the shortest chunk its prefill runs (serve.prepare_gemma4), and 0, no minimum, for Qwen, whose attention holds at most eight rows of scores for a chunk of any length (fused_attention.py)."""
+    global _min_suffix
+    _drop("its model is being unloaded")
+    _min_suffix = min_suffix
 
 
 def _drop(why: str) -> None:
@@ -431,9 +438,8 @@ def verify_upstream() -> None:
         expect_source("held turns", what, fn, EXPECTED_SHA256[what], OWES)
 
 
-def install_held_turns(min_suffix: int) -> None:
-    """Hold a leased conversation's cache between its turns; each prefill of a held conversation runs at least `min_suffix` tokens (0: no minimum). Installed after every other patch, over the functions they leave, its upstream verified first (verify_upstream)."""
-    global _min_suffix
+def install_held_turns() -> None:
+    """Hold a leased conversation's cache between its turns. Installed after every other patch, over the functions they leave, its upstream verified first (verify_upstream)."""
     import mlx.core as mx
     from mlx_vlm.generate import ar
     from mlx_vlm.server import generation
@@ -441,8 +447,6 @@ def install_held_turns(min_suffix: int) -> None:
 
     from .image_features import last_encode
     from .serve import preprocess_lock
-
-    _min_suffix = min_suffix
 
     served_render = server_openai.apply_chat_template
 

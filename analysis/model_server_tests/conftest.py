@@ -1,13 +1,12 @@
-"""The suite that needs the running model server: the bundled mlx server at the local cards' endpoint.
+"""The suite that needs the model server: the bundled mlx server.
 
-It runs only when this directory is named: `uv run pytest model_server_tests` from analysis/. Every test runs against whichever local model the server holds, and skips with a reason when mlx cannot run on the machine (it needs Apple silicon under macOS) or when the server is not up; a test marked `family` runs only while the server holds a model of that family. The server records only its latest request's rendered prompt, so a test marked `reads_rendering` runs while no other test of the suite runs, on any worker.
+It runs only when this directory is named: `uv run pytest model_server_tests --card <card name>` from analysis/. Every test runs on that local card's model, starting the server as any run does (lifecycle.up), and skips with a reason when mlx cannot run on the machine (it needs Apple silicon under macOS); a test marked `family` runs only on a card of that family. The server records only its latest request's rendered prompt, so a test marked `reads_rendering` runs while no other test of the suite runs, on any worker.
 """
 
 import fcntl
-import json
+import os
 import platform
 import sys
-import urllib.request
 from pathlib import Path
 
 import pytest
@@ -33,29 +32,15 @@ def _unservable_platform() -> str | None:
     return f"mlx runs only on Apple silicon under macOS; this machine is {platform.system()} on {platform.machine()}"
 
 
-def _served_card() -> str | None:
-    """The card whose model the local server holds, or None when no server answers. Asked at the address every local card's base_url names (serve.sole_bind), so these tests run against the server analysis talks to. A server holding a model no card declares fails loud."""
-    from locus.analysis.mlx.serve import sole_bind
-    from locus.analysis.model.cards import LocalCard, cards_of, model_id
-
-    host, port = sole_bind()
-    try:
-        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=2) as resp:
-            loaded = json.loads(resp.read()).get("loaded_model")
-    except OSError:
-        return None
-    if not loaded:
-        return None
-    for name in cards_of(LocalCard):
-        if model_id(name) == loaded:
-            return name
-    raise RuntimeError(f"the local server holds {loaded}, which no card declares")
+def pytest_addoption(parser):
+    parser.addoption("--card", help="the local card whose model the suite runs on")
 
 
 def pytest_configure(config):
+    # Where the tests' own helpers find the card (test_integration.served_model).
+    os.environ["LOCUS_TEST_CARD"] = config.getoption("card") or ""
     config.addinivalue_line(
-        "markers",
-        "family(name): runs only while the local server holds a model of that card family",
+        "markers", "family(name): runs only on a card of that family"
     )
     config.addinivalue_line(
         "markers",
@@ -73,34 +58,33 @@ def rendering_record_held(request, tmp_path_factory):
         yield
 
 
-@pytest.fixture(scope="session")
-def served_card() -> str:
-    """The name of the card whose model the local server holds."""
-    return _served_card()
+@pytest.fixture(scope="session", autouse=True)
+def served_card(request) -> str:
+    """The name of the card the suite runs on, with the server up for it."""
+    from locus.analysis.mlx import lifecycle
+
+    lifecycle.up()
+    return request.config.getoption("card")
 
 
 def pytest_collection_modifyitems(config, items):
     from locus.analysis.model.cards import LocalCard, cards_of, local_card
 
     here = [i for i in items if Path(i.path).is_relative_to(Path(__file__).parent)]
+    if not here:
+        return
+    name = config.getoption("card")
     reason = _unservable_platform()
-    served = None
-    if reason is None:
-        served = _served_card()
-        if served is None:
-            reason = (
-                "the bundled mlx server is not running — boot it on a local card "
-                f"({', '.join(cards_of(LocalCard))}) with "
-                "`uv run locus-mlx-serve <card name>` (free, local weights)"
-            )
+    if reason is None and name not in cards_of(LocalCard):
+        raise pytest.UsageError(
+            f"name the local card to run on: --card, one of {', '.join(cards_of(LocalCard))}"
+        )
     for item in here:
         if reason is not None:
             item.add_marker(pytest.mark.skip(reason=reason))
             continue
         family = item.get_closest_marker("family")
-        if family is not None and family.args[0] != local_card(served).family:
+        if family is not None and family.args[0] != local_card(name).family:
             item.add_marker(
-                pytest.mark.skip(
-                    reason=f"a {family.args[0]} test; the server holds {served}"
-                )
+                pytest.mark.skip(reason=f"a {family.args[0]} test; this runs on {name}")
             )

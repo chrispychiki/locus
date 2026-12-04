@@ -4,7 +4,7 @@ import json
 import subprocess
 
 import pytest
-from locus.analysis.mlx import telemetry
+from locus.analysis.mlx import paths, telemetry
 from locus.analysis.mlx.telemetry import MemoryTelemetry, memory_snapshot
 
 SIGNALS = {
@@ -42,7 +42,7 @@ class TestMemoryTelemetry:
     @pytest.fixture(autouse=True)
     def log_in_tmp(self, tmp_path, monkeypatch):
         self.log = tmp_path / "memory.jsonl"
-        monkeypatch.setattr(telemetry, "memory_log", lambda: self.log)
+        monkeypatch.setattr(paths, "memory_log", lambda: self.log)
 
     def records(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -68,7 +68,7 @@ class TestMemoryTelemetry:
 
     def test_a_full_log_rolls_one_generation_before_the_next_record(self, monkeypatch):
         """A resident server samples every second of every request for as long as it lives; without the roll the log fills the disk."""
-        monkeypatch.setattr(telemetry, "MEMORY_LOG_MAX_BYTES", 4096)
+        monkeypatch.setattr(paths, "LOG_MAX_BYTES", 4096)
         old = "x" * 4096 + "\n"
         self.log.write_text(old)
         MemoryTelemetry("req44").end()

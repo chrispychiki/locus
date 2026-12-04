@@ -10,7 +10,7 @@
 - **The canonical template moves a tool reply's images after its text.** It renders the reply's text in the reply block's quoted string and every image after the block's close, so screenshots sent each under a line naming its moment reach the model as all the lines, then all the screenshots: measured here on a reply of 24, the model gave 6 to 14 of them the wrong moment in seven of nine runs. The served template renders the parts in the order sent, each image's marker inside the quoted string where the image was sent, and in nine runs the model misplaced none. Google's formatter writes tool replies as text alone, so there is no reference layout to follow.
 - **Returned thinking begins with the channel's name.** The thinking budget and the thinking-aware grammar match single tokens, so the card's `thinking_markers` set the channel's own delimiters (`<|channel>` / `<channel|>`). Upstream's reasoning split tries that configured pair before its built-in `("<|channel>thought", "<channel|>")`, so every returned thought begins with `thought`, and replayed it renders the header twice. `install_reasoning_markers` drops a configured pair that a built-in pair refines, so the split removes the whole header; its whole-text cleanup, which also strips a leading `thought` after the built-in marker, is replaced by one that removes only the marker, since the canonical template opens the channel with its whole header and the text left is the thought itself.
 
-Each rewrite is keyed to the upstream source it replaces, and patching.py refuses the boot on drift.
+Each rewrite is keyed to the upstream source it replaces, and on drift patching.py refuses the server's boot, or, for the processor and its chat template, the model's load.
 """
 
 import logging
@@ -468,8 +468,8 @@ EXPECTED_VISION_CALL_SHA256 = (
 )
 
 
-def install_image_features(bound: int) -> None:
-    """Encode each of gemma4's images alone, materialized before the next, and keep what is encoded, up to `bound` image tokens (image_features.py). Upstream hands a request's whole image set to VisionModel.__call__ as one graph, so the encode's transient grows with the request's total pixels. The encoder treats every image independently — a list of differently sized images runs image by image, a stacked batch attends within each row under its own padding mask and pools each row alone — and reads nothing of an image but its pixels and its position ids, so an image alone encodes to what the whole call gives for it (bit for bit for a list; to float rounding for a stacked batch) and its tokens can be kept under a hash of those two. The processor stacks a request's images when they share a size and lists them otherwise, so an image is keyed and encoded as a batch of one whichever way it came, and a turn that adds screenshots of another size finds the earlier ones kept. Keyed to the pinned source; on drift, refuse to boot (patching.py).
+def install_image_features(kept: KeptFeatures) -> None:
+    """Encode each of gemma4's images alone, materialized before the next, and keep what is encoded in `kept` (image_features.py). Upstream hands a request's whole image set to VisionModel.__call__ as one graph, so the encode's transient grows with the request's total pixels. The encoder treats every image independently — a list of differently sized images runs image by image, a stacked batch attends within each row under its own padding mask and pools each row alone — and reads nothing of an image but its pixels and its position ids, so an image alone encodes to what the whole call gives for it (bit for bit for a list; to float rounding for a stacked batch) and its tokens can be kept under a hash of those two. The processor stacks a request's images when they share a size and lists them otherwise, so an image is keyed and encoded as a batch of one whichever way it came, and a turn that adds screenshots of another size finds the earlier ones kept. Keyed to the pinned source; on drift, refuse to boot (patching.py).
 
     A list of images, and a stacked batch sent without position ids, are encoded this way; any other input goes to upstream as it came."""
     import mlx.core as mx
@@ -486,7 +486,6 @@ def install_image_features(bound: int) -> None:
         "installed version, then re-pin (analysis/src/locus/analysis/mlx/gemma4.py).",
     )
     original = VisionModel.__call__
-    kept = KeptFeatures(bound)
     # Upstream encodes a list by calling the model again on each image, which lands back here.
     alone = False
 
@@ -713,7 +712,7 @@ def canonical_template() -> str:
 
 
 def install_processor_contract() -> None:
-    """Have every gemma4 processor encode an image at encoded_size and render with canonical_template's template; on drift, refuse to boot (patching.py).
+    """Have every gemma4 processor encode an image at encoded_size and render with canonical_template's template; on drift, refuse (patching.py).
 
     The template is fetched and checked here, before any processor loads, because upstream loads a gemma4 processor through its own AutoProcessor hook (mlx_vlm/models/base.py install_auto_processor_patch), which answers any exception from the processor's from_pretrained by falling back to transformers' own processor: a refusal raised there would never reach the caller."""
     from mlx_vlm.models.gemma4 import processing_gemma4

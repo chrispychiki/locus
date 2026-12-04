@@ -384,13 +384,13 @@ def test_a_card_that_refuses_is_the_cards_finding_and_every_check_still_runs(
     card_roster(
         monkeypatch,
         tmp_path,
-        {"local-portless": card_body(LOCAL_CARD, base_url="http://127.0.0.1/v1")},
+        {"local-familyless": card_body(LOCAL_CARD, family=None)},
     )
 
     checks = run_doctor(capsys, clean=False)
     assert checks["cards"]["ok"] is False
-    assert "local-portless.toml" in checks["cards"]["finding"]
-    assert "base_url" in checks["cards"]["finding"]
+    assert "local-familyless.toml" in checks["cards"]["finding"]
+    assert "family" in checks["cards"]["finding"].replace("local-familyless", "")
     assert checks["model_prices"]["ok"] is False
     assert "cards check" in checks["model_prices"]["finding"]
     others = {

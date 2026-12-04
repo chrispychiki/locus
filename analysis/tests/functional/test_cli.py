@@ -43,10 +43,10 @@ from locus.evidence.db import connect
 
 @pytest.fixture(autouse=True)
 def no_server_answers(monkeypatch):
-    """A verb that prices a local card asks that card's server how busy it is. No test here is about the server, so the query is stubbed to answer as an absent server does, whatever is running on this machine."""
+    """A verb that prices a local card asks the local server how busy it is. No test here is about the server, so the query is stubbed to answer as an absent server does, whatever is running on this machine."""
     from locus.analysis.model import openai_compat
 
-    monkeypatch.setattr(openai_compat, "server_health", lambda base_url: None)
+    monkeypatch.setattr(openai_compat, "server_health", lambda: None)
 
 
 def read_output(capsys):
@@ -1332,7 +1332,6 @@ def test_analyze_derives_the_analysis_dir_from_occasion_and_subject(
         }
 
     monkeypatch.setattr("locus.analysis.engine.run_analysis", fake_analysis)
-    serving_the_default_card(monkeypatch)
     before = datetime.now(UTC)
     main(["analyze", rid, "what happened?", "--run"])
 
@@ -1366,43 +1365,20 @@ def test_analyze_derives_the_analysis_dir_from_occasion_and_subject(
         main(["analyze", rid, "what happened?", "--out", "somewhere"])
 
 
-def serving_the_default_card(monkeypatch):
-    """The default card's server answers, serving the card's model with nothing in line."""
-    from locus.analysis.model import openai_compat
-    from locus.analysis.model.cards import declared_card
+def test_a_run_whose_server_is_refused_never_has_a_home(tmp_path, capsys, monkeypatch):
+    """A local card's run has its server up before anything renders: when it cannot start, the run is refused in its words, leaving nothing in analyses/."""
+    from locus.analysis.mlx import lifecycle
+    from locus.evidence.refusal import Refused
 
-    model = declared_card(LOCAL_CARD).model
-    monkeypatch.setattr(
-        openai_compat,
-        "server_health",
-        lambda base_url: {
-            "loaded_model": model,
-            "admission": {"running": 0, "waiting": 0},
-        },
-    )
+    def refused():
+        raise Refused("the local server did not start")
 
-
-def test_a_run_with_no_server_is_refused_before_it_has_a_home(
-    tmp_path, capsys, monkeypatch
-):
-    """A local card's run asks its server first: with none answering, or one serving another model, the run is refused in its own words before anything renders, leaving nothing in analyses/."""
+    monkeypatch.setattr(lifecycle, "up", refused)
     _db, _conn, rows = loaded_fixture_db(tmp_path, monkeypatch)
-    with pytest.raises(SystemExit) as refusal:
+    with pytest.raises(SystemExit, match="did not start"):
         main(["analyze", rows[0]["recorder_slice"], "what happened?", "--run"])
-    assert "no server answers" in str(refusal.value)
     said = capsys.readouterr()
     assert not [line for line in said.out.splitlines() if line.startswith("started ")]
-    assert not (data_home(tmp_path) / "analyses").exists()
-
-    from locus.analysis.model import openai_compat
-
-    monkeypatch.setattr(
-        openai_compat,
-        "server_health",
-        lambda base_url: {"loaded_model": "another/model", "admission": {}},
-    )
-    with pytest.raises(SystemExit, match="serves another/model"):
-        main(["analyze", rows[0]["recorder_slice"], "what happened?", "--run"])
     assert not (data_home(tmp_path) / "analyses").exists()
 
 
@@ -1444,7 +1420,6 @@ def test_a_multi_slice_analysis_subject_counts_its_extras(
         }
 
     monkeypatch.setattr("locus.analysis.engine.run_analysis", fake_analysis)
-    serving_the_default_card(monkeypatch)
     main(
         [
             "analyze",
