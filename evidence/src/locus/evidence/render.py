@@ -13,8 +13,8 @@ Assets behind session cookies or referer checks 403 at replay and surface as fai
 
 import json
 import sqlite3
-import tempfile
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -349,6 +349,7 @@ class RenderSession:
         self._inflight: dict = {}
         self._done: dict = {}
         self._pw = self._browser = self.page = self._harness_path = None
+        self._scratch = ExitStack()
 
     def __enter__(self) -> Self:
         harness = HARNESS.format(
@@ -357,9 +358,12 @@ class RenderSession:
             seek_js=Path(__file__).with_name("replay_seek.js").as_uri(),
             replay_css=vendored("rrweb-replay-*.min.css").as_uri(),
         )
-        with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False) as f:
-            f.write(harness)
-            self._harness_path = f.name
+        from .deployment import scratch
+
+        # The page loads the vendored player from disk, so it has to be a file.
+        folder = self._scratch.enter_context(scratch("render"))
+        self._harness_path = folder / "harness.html"
+        self._harness_path.write_text(harness)
         return self
 
     def _ensure_page(self, label: str, scale: float) -> None:
@@ -515,6 +519,7 @@ class RenderSession:
         return ScreenshotResult(timestamp=ts, path=str(screenshot_path), faults=faults)
 
     def __exit__(self, *exc) -> None:
-        self.release()
-        if self._harness_path is not None:
-            Path(self._harness_path).unlink(missing_ok=True)
+        try:
+            self.release()
+        finally:
+            self._scratch.close()

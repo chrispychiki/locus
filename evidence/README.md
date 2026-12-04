@@ -13,6 +13,7 @@ config/                                              the deployment-wide declara
     cards/{name}.toml                                the model cards — what the deployment can analyze with, one marked `default = true` (analysis/README.md)
 data/                                                everything the deployment accretes, created as first use needs it
     events.db
+    events.db.derive.lock                            held while one process derives, so two never derive at once
     context/{snippet}.md                             the operator's business frame
     spend.jsonl                                      the paid-analysis ledger (analysis/README.md)
     operator.md  notes.jsonl                         the deployment's memory of its operator (AGENTS.md)
@@ -26,7 +27,21 @@ data/                                                everything the deployment a
         *.html                                       the default pages browse open composes at derived
                                                      names, and the agent's own pages under their own names
     analyses/…                                       analysis directories — one per run (analysis/README.md)
-    cache/                                           tool caches (ruff, the workspace-root pytest run)
+    mlx/                                             the local model server's logs (analysis/README.md)
+    cache/                                           caches and a command's scratch, any of it deletable while
+                                                     no Locus command runs, at the cost given for each
+        ruff/  pytest/                               the tools' own; they rebuild them
+        gemini_uploads.db                            images already uploaded to Gemini's Files API, by key.
+                                                     Deleted, every image uploads again, and the storage
+                                                     bound counts none of the uploads still live from the
+                                                     last 48h (analysis/src/locus/analysis/model/gemini.py)
+        price_registry_memo.json                     the day's fetch of the public price registry. Deleted,
+                                                     the next stated price fetches it again
+        r2_token_ids.json                            the R2 token's id. Deleted, the next store read asks
+                                                     Cloudflare for it again
+        render/  pricing/                            scratch: a folder per render session or local price,
+                                                     removed when it ends (deployment.py's scratch); a
+                                                     deleted one costs nothing
 ```
 
 `locus browse` is the deployment's browser: headed windows the agent drives and the operator watches — a replay page opened at a citation, a slice played back for a doubted finding, a page the agent composed. Every http(s) page it loads carries the internal-traffic cookie, so a site with the Locus tag records the visit as internal traffic, which every count excludes (`recorder/README.md`). Each instance is its own window, addressed `w1`, `w2`, …, every command names the window it acts on, and `show` is the only command that brings a window to the front. Windows, logins, and refs from `read` survive between commands. `open` on a page a window already holds refuses and names the window. `locus browse help` lists the commands.

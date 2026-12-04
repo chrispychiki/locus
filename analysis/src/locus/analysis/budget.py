@@ -179,8 +179,7 @@ def _local_count(model: str) -> Callable[..., list[Count]]:
     """A local card's payload counted by its server's own code (mlx/count.py): the window composed into the real client, so the request is the one a run sends, with each activity-screenshot replaced by a blank image of the size the renderer will draw it at: the client's screenshot_size of the slice's viewport at that moment (slices.viewport_at). The count reads an image's size, not its pixels."""
 
     def one(conn, window, contract, moments, site_contexts) -> Count:
-        import tempfile
-
+        from locus.evidence.deployment import scratch
         from locus.evidence.slices import viewport_at, viewport_events
         from PIL import Image
 
@@ -194,7 +193,7 @@ def _local_count(model: str) -> Callable[..., list[Count]]:
         viewports = {
             s.slice_id: viewport_events(conn, s.slice_id) for s in window.slices
         }
-        with tempfile.TemporaryDirectory(prefix="locus_price_") as tmp:
+        with scratch("pricing") as folder:
             shots = {}
             for slice_id, timestamps in moments.items():
                 events = viewports[slice_id]
@@ -202,7 +201,7 @@ def _local_count(model: str) -> Callable[..., list[Count]]:
                     width, height = conv.screenshot_size(
                         *viewport_at(events, ts), pushed=True
                     )
-                    blank = Path(tmp) / f"{width}x{height}.png"
+                    blank = folder / f"{width}x{height}.png"
                     if not blank.exists():
                         Image.new("RGB", (width, height)).save(blank)
                     shots[(labels[slice_id], ts)] = blank

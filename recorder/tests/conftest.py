@@ -13,7 +13,7 @@ from _support import (
 
 
 def pytest_configure(config):
-    """The suite's once-only work, run in the one process that runs once: building the recorder writes into a shared directory under the clone, and anything session-scoped is per-worker under xdist, so the controller — the process whose config carries no `workerinput`, which a plain undistributed run also lacks — does it before a single worker spawns.
+    """The suite's once-only work, run in the one process that runs once: building the recorder writes into a shared directory under the working tree, and anything session-scoped is per-worker under xdist, so the controller — the process whose config carries no `workerinput`, which a plain undistributed run also lacks — does it before a single worker spawns.
 
     The script-tag bundle is what the snippet-autostart suite serves; the library bundle is what the recorder-integration suite serves."""
     if hasattr(config, "workerinput"):

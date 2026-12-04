@@ -12,7 +12,7 @@
 - PayloadOverflow — the payload is over the card's fit budget; the price report is attached (`.price`). A Price that did not fit is refused before anything starts; one that did is priced again when it runs, since counts are never stored.
 - SpendWall — a declared spend cap is reached.
 
-Any other refusal is a name that does not resolve (a slice, the card, a site's context) or makes no window, the card's server not serving it, or a deployment that can run no analysis (a script outside the clone, a missing extra or key, a declaration that does not parse). `price` raises Refused too.
+Any other refusal is a name that does not resolve (a slice, the card, a site's context) or makes no window, the card's server not serving it, or a deployment that can run no analysis (a script run outside the deployment root, a missing extra or key, a declaration that does not parse). `price` raises Refused too.
 
 Anything else the run raises is raised as itself, its traceback in the analysis's log. Whatever is raised once the analysis has its directory names that log in a note.
 
@@ -27,7 +27,7 @@ Several analyses are several `run`s on threads, which share what the process has
 
 `at_once` is how many run at a time, each rendering its screenshots in a browser of its own; what that costs and buys on each backend is in the analyze-recordings skill. Analyses reach the model in the order their rendering finishes, not the order they started: take results as they complete.
 
-Run a script using this with `uv run python <file>` from inside the clone, which gives it the deployment's environment; the file itself can live anywhere. A SIGTERM or SIGKILL to the script takes its analyses with it: each log then ends without a result line, and its directory keeps the transcripts written so far. Ctrl-C (SIGINT) reaches only the main thread, so runs on a pool carry on to their end; a script meant to stop on it sets `signal.signal(signal.SIGINT, signal.SIG_DFL)`.
+Run a script using this with `uv run python <file>` from inside the deployment root, which gives it the deployment's environment; the file itself can live anywhere. A SIGTERM or SIGKILL to the script takes its analyses with it: each log then ends without a result line, and its directory keeps the transcripts written so far. Ctrl-C (SIGINT) reaches only the main thread, so runs on a pool carry on to their end; a script meant to stop on it sets `signal.signal(signal.SIGINT, signal.SIG_DFL)`.
 """
 
 import json

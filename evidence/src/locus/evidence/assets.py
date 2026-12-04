@@ -1,6 +1,6 @@
 """The evidence package's non-Python assets: the bun scripts under distill/ and the vendored rrweb player under vendor/.
 
-They sit at the evidence root of the clone the package is installed from in editable mode. An install that cannot see both there fails loud rather than shelling out to a path that does not exist.
+They sit at the evidence root of the working tree the package is installed from in editable mode. An install that cannot see both there fails loud rather than shelling out to a path that does not exist.
 """
 
 from pathlib import Path
@@ -11,7 +11,7 @@ def _evidence_root() -> Path:
     if not ((root / "distill").is_dir() and (root / "vendor").is_dir()):
         raise FileNotFoundError(
             f"locus cannot see its non-Python assets (distill/, vendor/) at {root}: "
-            "locus-evidence runs from its clone, installed by ./install.sh from the deployment root"
+            "locus-evidence runs from its working tree, installed by ./install.sh from the deployment root"
         )
     return root
 

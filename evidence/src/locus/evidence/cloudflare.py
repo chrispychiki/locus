@@ -37,15 +37,21 @@ def declared_account() -> str | None:
     return os.environ.get("CLOUDFLARE_ACCOUNT_ID")
 
 
+# The cache a deployment keeps its R2 tokens' ids in, under its data/cache/ (deployment.cache_file).
+R2_TOKEN_IDS = "r2_token_ids.json"
+
+
 def r2_endpoint(account_id: str) -> str:
     """R2's S3 endpoint for an account — the one composition of the `{account}.r2.cloudflarestorage.com` URL. r2_s3_credentials returns it beside the keys it derives (the consumers with derived keys read it there); the credless paths — an AWS-chain store, the profile credential_process writes — compose it here."""
     return f"https://{account_id}.r2.cloudflarestorage.com"
 
 
-def r2_s3_credentials(account_id: str, api_token: str) -> dict:
-    """Derive R2's S3 credentials from a Cloudflare API token with R2 access: access key id = the token's id, secret = SHA-256 of the token value. The id is fetched once via the token-verify API and cached (it is stable and not secret); the secret is recomputed locally every call, so nothing derived is persisted. The S3 client itself (store.py) knows nothing about Cloudflare."""
+def r2_s3_credentials(account_id: str, api_token: str, *, cache: Path | None) -> dict:
+    """Derive R2's S3 credentials from a Cloudflare API token with R2 access: access key id = the token's id, secret = SHA-256 of the token value. The id is fetched via the token-verify API, once when there is a `cache` to keep it in (it is stable and not secret: R2_TOKEN_IDS), and on every call when there is none; the secret is recomputed locally every call, so nothing derived is persisted. The S3 client itself (store.py) knows nothing about Cloudflare."""
     secret = hashlib.sha256(api_token.encode()).hexdigest()
-    access_key_id = _cached_r2_token_id(account_id, api_token)
+    access_key_id = (
+        None if cache is None else _cached_r2_token_id(cache, account_id, api_token)
+    )
     if access_key_id is None:
         import urllib.request
 
@@ -58,18 +64,13 @@ def r2_s3_credentials(account_id: str, api_token: str) -> dict:
         if not verify.get("success"):
             raise RuntimeError(f"token verify failed: {verify.get('errors')}")
         access_key_id = verify["result"]["id"]
-        _cache_r2_token_id(account_id, api_token, access_key_id)
+        if cache is not None:
+            _cache_r2_token_id(cache, account_id, api_token, access_key_id)
     return {
         "endpoint": r2_endpoint(account_id),
         "access_key_id": access_key_id,
         "secret_access_key": secret,
     }
-
-
-def _r2_token_id_cache_path() -> Path:
-    from .deployment import machine_cache_dir
-
-    return machine_cache_dir() / "r2_token_ids.json"
 
 
 def _r2_token_fingerprint(account_id: str, api_token: str) -> str:
@@ -78,16 +79,17 @@ def _r2_token_fingerprint(account_id: str, api_token: str) -> str:
     ]
 
 
-def _cached_r2_token_id(account_id: str, api_token: str) -> str | None:
+def _cached_r2_token_id(path: Path, account_id: str, api_token: str) -> str | None:
     try:
-        cache = json.loads(_r2_token_id_cache_path().read_text())
+        cache = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
     return cache.get(_r2_token_fingerprint(account_id, api_token))
 
 
-def _cache_r2_token_id(account_id: str, api_token: str, token_id: str) -> None:
-    path = _r2_token_id_cache_path()
+def _cache_r2_token_id(
+    path: Path, account_id: str, api_token: str, token_id: str
+) -> None:
     try:
         cache = json.loads(path.read_text()) if path.exists() else {}
     except (OSError, ValueError):

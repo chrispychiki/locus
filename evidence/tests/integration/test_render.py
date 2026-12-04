@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 from _support import (
     dom_content_loaded,
+    own_deployment,
     sized_meta,
     synthetic,
 )
@@ -13,6 +14,25 @@ from locus.evidence.slices import (
     covering_snapshot_ts,
     materialize_slices,
 )
+
+
+@pytest.fixture(autouse=True)
+def deployment(tmp_path, monkeypatch):
+    """Each test renders in a deployment of its own, at its cwd (contained): a session keeps its page in the deployment's data/."""
+    own_deployment(tmp_path, monkeypatch)
+
+
+def test_the_page_is_the_sessions_own_for_as_long_as_it_lasts(corpus, tmp_path):
+    row = corpus.execute(
+        "SELECT id FROM slices WHERE status='replayable' ORDER BY start_ts LIMIT 1"
+    ).fetchone()
+    scratch = tmp_path / "data" / "cache" / "render"
+    with RenderSession(corpus, {"S1": row["id"]}, tmp_path / "one"):
+        (one,) = scratch.iterdir()
+        with RenderSession(corpus, {"S1": row["id"]}, tmp_path / "two"):
+            assert len(list(scratch.iterdir())) == 2, "each session has its own"
+        assert [path.name for path in one.iterdir()] == ["harness.html"]
+    assert list(scratch.iterdir()) == []
 
 
 def native(width, height):

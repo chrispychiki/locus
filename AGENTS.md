@@ -13,7 +13,7 @@ The terms this system speaks precisely, defined once. The operator won't necessa
 - **session** — a visitor's episode on the site. Colloquial use is free; any quantification takes its boundary from `config/definitions.toml`, where the operator's meanings live, applied to the recordings as the db's `sessions` table.
 - **chunk** — the recorder's upload unit: a gzipped, self-describing batch of events; arrives arbitrarily late by design.
 - **store** — the operator's own object store, where chunks land; the agent reads it directly with the operator's credentials.
-- **deployment** — one clone, one store, one db.
+- **deployment** — one store, one db, and its **deployment root**: the folder of the git clone the running `locus` comes from, where everything the deployment accretes is kept.
 - **snippet** — a site's id within the deployment: public in the tag, an organizational prefix in the bucket, not a security boundary.
 - **slice** — the unit a recording is stored and replayed in, stamped self-covering by the recorder so it replays standalone. Machinery, not behavior: how slices compose into a session is derived from the evidence under the operator's definition, never stamped by the recorder.
 - **analysis** — one run of `locus analyze`: one question put to the model over recorded evidence, one cited answer, recorded in its own directory.

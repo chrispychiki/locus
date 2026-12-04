@@ -1,6 +1,6 @@
 """Gemini-direct backend — the stateful Interactions API, images via the Files API.
 
-Images are never inlined: every image uploads through the Files API and is referenced by URI, so request size never bounds visual context. Uploads are cached in a local SQLite table keyed by API key and content hash — the same image bytes hit the cache from any path, so analyses that hardlink screenshots into their own directories never re-upload what an earlier analysis already sent, while a remote file is readable only through the key that uploaded it, so a rotated key's rows simply miss and re-upload rather than serving URIs the new key cannot read; Gemini holds files for 48h (https://ai.google.dev/gemini-api/docs/files: "Files are stored for 48 hours"), the cache trusts them for 47h. Remote storage is bounded where it grows: an upload that would push live bytes past MAX_STORAGE_BYTES first deletes remote files older than PROTECTED_AGE_S, oldest first, forgetting a cache row only when the remote delete actually succeeded.
+Images are never inlined: every image uploads through the Files API and is referenced by URI, so request size never bounds visual context. Uploads are cached in a local SQLite table keyed by API key and content hash — the same image bytes hit the cache from any path, so analyses that hardlink screenshots into their own directories never re-upload what an earlier analysis already sent, while a remote file is readable only through the key that uploaded it, so a rotated key's rows simply miss and re-upload rather than serving URIs the new key cannot read; Gemini holds files for 48h (https://ai.google.dev/gemini-api/docs/files: "Files are stored for 48 hours"), the cache trusts them for 47h. Remote storage is bounded where it grows: an upload that would push live bytes past MAX_STORAGE_BYTES first deletes remote files older than PROTECTED_AGE_S, oldest first, forgetting a cache row only when the remote delete actually succeeded. Live bytes are what this deployment's cache recorded uploading and not yet expired, so the bound holds per deployment: deployments on one key share its project's Files API storage (20 GB per project, https://ai.google.dev/gemini-api/docs/files), each counting only its own uploads, and a deleted cache counts none of the uploads still live from the last 48h.
 
 The conversation is stateful at the server (store=true, each turn chaining previous_interaction_id): the wire carries only what this turn adds, the server holds the history exactly as the model produced it — thought signatures included, so reasoning continuity costs no client bookkeeping.
 What the model sees does not change with the transport shape: every turn re-reads (and re-bills) the whole conversation, and the record persisted at the protocol layer is the full conversation as this client holds it.
@@ -66,10 +66,10 @@ def image_tier_tokens(resolution: str | None) -> int:
 
 
 def default_cache_path() -> Path:
-    """The upload cache's home: one per machine (locus.evidence.deployment.machine_cache_dir). What it caches — an image's bytes already uploaded to the Files API — belongs to the API key, not to any deployment or working directory, and a cache that moved with the shell's cwd would silently re-upload everything from a different one."""
-    from locus.evidence.deployment import machine_cache_dir
+    """The upload cache's home: the deployment's data/cache/."""
+    from locus.evidence.deployment import cache_file
 
-    return machine_cache_dir() / "gemini_uploads.db"
+    return cache_file("gemini_uploads.db")
 
 
 def _client(**kwargs):

@@ -1,4 +1,4 @@
-"""Analysis-side test scaffolding: the deployment's Gemini id, hand-built claims and verdicts, a scripted Conversation, and the offline count.
+"""Analysis-side test scaffolding: the shipped Gemini card's name, hand-built claims and verdicts, a scripted Conversation, and the offline count.
 The event builders, db builders, and the fixtures both suites share live in evidence/tests/_support.py, which conftest.py puts on the import path."""
 
 import tomllib
@@ -12,8 +12,10 @@ from locus.analysis.model.protocol import Conversation
 
 REPO = Path(__file__).resolve().parents[2]
 
-# The deployment's Gemini model, from the card that owns the id.
-GEMINI = cards_of(GeminiCard)[0]
+
+def gemini_name() -> str:
+    """The shipped Gemini card's name, from the roster shipped_card_roster pins for each test."""
+    return cards_of(GeminiCard)[0]
 
 
 def card_roster(
@@ -314,7 +316,7 @@ def paid_conversation(tmp_path, replies, wire_log=None):
 
     conversation = GeminiConversation(
         "sys",
-        card=gemini_card(GEMINI),
+        card=gemini_card(gemini_name()),
         cache_path=tmp_path / "cache.db",
         record_dir=tmp_path / "payloads",
     )
@@ -336,7 +338,7 @@ def gemini_key(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def shipped_card_roster(monkeypatch):
-    """Tests chdir off the clone freely, and the card declarations resolve from the deployment root at cwd — pin them to the repo's shipped ones so a moved cwd never strands a card lookup.
+    """Tests chdir off the working tree freely, and the card declarations resolve from the deployment root at cwd — pin them to the repo's shipped ones so a moved cwd never strands a card lookup, and a working tree that is no deployment root, a git worktree's, still reads its own.
     A test of the declarations themselves overrides with its own roster (card_roster)."""
     from locus.analysis.model import cards
 
@@ -345,7 +347,7 @@ def shipped_card_roster(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def spend_isolation(tmp_path_factory, monkeypatch):
-    """Every test runs against its own spend home: the declaration and ledger land in a throwaway root, the price-registry fetch is offline, and the once-per-process verification throttle is reset — so no test writes spend into the working clone or touches the network. The root starts as a fresh clone does — the repo's shipped spend.toml, byte-identical — and spend tests overwrite that declaration and seed the ledger as they need."""
+    """Every test runs against its own spend home: the declaration and ledger land in a throwaway root, the price-registry fetch is offline, and the once-per-process verification throttle is reset — so no test writes spend into the real deployment or touches the network. The root starts as a fresh clone does — the repo's shipped spend.toml, byte-identical — and spend tests overwrite that declaration and seed the ledger as they need."""
     from locus.analysis import spend
 
     root = tmp_path_factory.mktemp("spend_root")

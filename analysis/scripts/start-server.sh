@@ -7,10 +7,11 @@ set -eu
 [ $# -eq 1 ] || { echo "usage: start-server.sh <card name>   (an openai-compatible card in config/cards/)" >&2; exit 1; }
 
 # The package root the server runs from; the venv is the workspace's, above it. Where the server
-# writes — the machine-level pidfile, the serve log under the deployment's data/ — is paths.py's.
+# writes — the user account's pidfile, the serve log under the deployment's data/ — is paths.py's.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$ROOT/../.venv/bin/python"
-# Everything below resolves against this script's own clone, whatever the caller's cwd.
+# Everything below runs from this script's own folder, so it serves the deployment that folder is
+# in, whatever the caller's cwd.
 cd "$ROOT"
 # Host and port come from the card's base_url — the same derivation boot uses.
 BIND="$("$PY" -c 'from locus.analysis.mlx.serve import print_bind; print_bind()' "$1")"

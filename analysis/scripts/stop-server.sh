@@ -5,8 +5,6 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# paths.py resolves against the clone it is imported from, so read it from this script's own.
-cd "$ROOT"
 PIDFILE="$("$ROOT/../.venv/bin/python" -c 'from locus.analysis.mlx.paths import PIDFILE; print(PIDFILE)')"
 
 echo "current timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"

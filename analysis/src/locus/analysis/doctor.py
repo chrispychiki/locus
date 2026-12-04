@@ -235,7 +235,7 @@ def _store_check(deployment_root: Path, bun_ok: bool) -> dict:
             "ok": False,
             "finding": f"no doctor.js at {store / 'scripts'} — the store "
             f"package owns the declared-vs-live comparison; "
-            f"restore the clone",
+            f"restore it from git",
         }
     if not bun_ok:
         return {

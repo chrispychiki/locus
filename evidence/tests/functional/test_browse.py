@@ -10,7 +10,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import pytest
-from locus.evidence.browse import run, sock_for
+from locus.evidence.browse import _connect, in_home, run, sock_for
 
 
 def test_help_answers_without_booting_a_browser(tmp_path):
@@ -18,6 +18,58 @@ def test_help_answers_without_booting_a_browser(tmp_path):
     assert code == 0
     assert "open" in out
     assert not sock_for(tmp_path / "browse").exists()
+
+
+def test_a_home_deeper_than_a_socket_path_may_be_still_serves(tmp_path):
+    # The socket is bound and reached by its name from inside the home, so how deep the
+    # deployment root sits never meets the system's cap on a socket's path.
+    home = tmp_path / ("d" * 100) / "browse"
+    home.mkdir(parents=True)
+    assert len(os.fsencode(sock_for(home))) > 104
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    with in_home(home):
+        server.bind(sock_for(home).name)
+    server.listen(1)
+    try:
+        client = _connect(sock_for(home))
+        assert client is not None
+        client.close()
+    finally:
+        server.close()
+
+
+def test_a_lock_held_with_nothing_answering_says_who_holds_it_and_for_how_long(
+    tmp_path,
+):
+    # A daemon can hold the lock without answering at the socket, keeping every new one out;
+    # the command's give-up names the holder and how long it has run.
+    home = tmp_path / "held"
+    home.mkdir(parents=True)
+    hold = (
+        "import fcntl, sys, time\n"
+        "lock = open(sys.argv[1], 'w')\n"
+        "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "print('held', flush=True)\n"
+        "time.sleep(60)"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", hold, str(home / "daemon.lock")],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = run(home, ["list"], timeout_s=3)
+        said = err.getvalue()
+        assert code == 1
+        assert f"pid {holder.pid}, running for " in said
+        assert f"holds {home / 'daemon.lock'}" in said
+        assert "If it is still booting, run the command again once it is up" in said
+    finally:
+        holder.kill()
+        holder.wait()
 
 
 def test_a_racing_daemon_defers_and_leaves_the_winners_socket_alone(tmp_path):
@@ -30,7 +82,8 @@ def test_a_racing_daemon_defers_and_leaves_the_winners_socket_alone(tmp_path):
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     sock_path = sock_for(home)
     winner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    winner.bind(str(sock_path))
+    with in_home(home):
+        winner.bind(sock_path.name)
     winner.listen(1)
     try:
         loser = subprocess.run(
@@ -40,8 +93,9 @@ def test_a_racing_daemon_defers_and_leaves_the_winners_socket_alone(tmp_path):
             check=False,
         )
         assert loser.returncode == 0, loser.stderr
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-            probe.connect(str(sock_path))
+        probe = _connect(sock_path)
+        assert probe is not None, "the winner's socket still answers"
+        probe.close()
     finally:
         winner.close()
         sock_path.unlink(missing_ok=True)
@@ -499,8 +553,9 @@ def test_quit_closes_every_window_and_the_daemon(home):
 def _raw(home: Path, request: dict) -> dict:
     import json
 
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.connect(str(sock_for(home)))
+    s = _connect(sock_for(home))
+    assert s is not None, "a daemon answers"
+    with s:
         s.settimeout(60)
         s.sendall(json.dumps(request).encode() + b"\n")
         buf = b""

@@ -13,7 +13,12 @@ from concurrent.futures import ThreadPoolExecutor
 from queue import Full, Queue
 
 from .chunk import decode_or_skip, parse_chunk_key
-from .cloudflare import declared_account, r2_endpoint, r2_s3_credentials
+from .cloudflare import (
+    R2_TOKEN_IDS,
+    declared_account,
+    r2_endpoint,
+    r2_s3_credentials,
+)
 
 GET_CONCURRENCY = 64
 LIST_CONCURRENCY = 24
@@ -264,7 +269,9 @@ def store_for(url: str) -> S3Store:
     endpoint = access_key = secret = None
     token = os.environ.get("CLOUDFLARE_API_TOKEN")
     if account and token and not os.environ.get("AWS_ACCESS_KEY_ID"):
-        creds = r2_s3_credentials(account, token)
+        from .deployment import cache_file
+
+        creds = r2_s3_credentials(account, token, cache=cache_file(R2_TOKEN_IDS))
         access_key, secret = creds["access_key_id"], creds["secret_access_key"]
         endpoint = creds["endpoint"]
     elif account:

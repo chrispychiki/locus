@@ -24,7 +24,7 @@ from _support import build_recorder
 
 
 def _require_configured() -> None:
-    """Fail loud when this clone is not a configured deployment.
+    """Fail loud when the deployment root here is not a configured deployment.
 
     Reads without exporting: configure must not change the environment the tests
     then run in. The worker URL is not probed here — it is derived from these
@@ -54,7 +54,7 @@ def _require_configured() -> None:
 
 
 def pytest_configure(config):
-    """Once-only setup: refuse an unconfigured clone, then build the recorder
+    """Once-only setup: refuse an unconfigured deployment, then build the recorder
     library the drive serves. Under xdist only the controller runs this; workers
     inherit the built bundles on disk.
     """
@@ -72,7 +72,7 @@ def recorder_dist():
 
 @pytest.fixture(autouse=True)
 def at_deployment():
-    """Every live test runs from the clone's deployment root, with its own
+    """Every live test runs from the deployment root, with its own
     environment restored after.
 
     Locus resolves the store and credentials by walking cwd upward, so the

@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from _analysis_support import GEMINI, horizon_at
+from _analysis_support import gemini_name, horizon_at
 from _cli_support import deploy_at
 from _support import (
     FIXTURE,
@@ -314,27 +314,34 @@ def test_doctor_without_credentials_names_where_they_bank(
     assert "store/.env" in checks["store"]["fix"]
 
 
-REGISTRY = {
-    f"gemini/{model}": {
-        "input_cost_per_token": declared_pricing(model)["input_per_mtok"] / 1e6,
-        "cache_read_input_token_cost": declared_pricing(model)["cached_input_per_mtok"]
-        / 1e6,
-        "output_cost_per_token": declared_pricing(model)["output_per_mtok"] / 1e6,
-        "output_cost_per_reasoning_token": declared_pricing(model)["output_per_mtok"]
-        / 1e6,
+def registry() -> dict:
+    return {
+        f"gemini/{model}": {
+            "input_cost_per_token": declared_pricing(model)["input_per_mtok"] / 1e6,
+            "cache_read_input_token_cost": declared_pricing(model)[
+                "cached_input_per_mtok"
+            ]
+            / 1e6,
+            "output_cost_per_token": declared_pricing(model)["output_per_mtok"] / 1e6,
+            "output_cost_per_reasoning_token": declared_pricing(model)[
+                "output_per_mtok"
+            ]
+            / 1e6,
+        }
+        for model in cards_of(GeminiCard)
     }
-    for model in cards_of(GeminiCard)
-}
 
 
 def test_doctor_verifies_declared_model_prices(tmp_path, capsys, monkeypatch):
     from locus.analysis import spend
 
     healthy_surroundings(tmp_path, monkeypatch)
-    monkeypatch.setattr(spend, "_fetch_registry", lambda: REGISTRY)
+    monkeypatch.setattr(spend, "_fetch_registry", registry)
 
     checks = run_doctor(capsys)
-    card = next(c for c in checks["model_prices"]["cards"] if c["model"] == GEMINI)
+    card = next(
+        c for c in checks["model_prices"]["cards"] if c["model"] == gemini_name()
+    )
     assert card["status"] == "verified"
 
 
@@ -343,22 +350,25 @@ def test_doctor_flags_price_drift_naming_both_numbers(tmp_path, capsys, monkeypa
 
     healthy_surroundings(tmp_path, monkeypatch)
     repriced = {
-        f"gemini/{GEMINI}": {
-            **REGISTRY[f"gemini/{GEMINI}"],
+        f"gemini/{gemini_name()}": {
+            **registry()[f"gemini/{gemini_name()}"],
             "input_cost_per_token": 5e-07,
         }
     }
     monkeypatch.setattr(spend, "_fetch_registry", lambda: repriced)
 
     checks = run_doctor(capsys, clean=False)
-    card = next(c for c in checks["model_prices"]["cards"] if c["model"] == GEMINI)
+    card = next(
+        c for c in checks["model_prices"]["cards"] if c["model"] == gemini_name()
+    )
     assert card["status"] == "drift"
     (mismatch,) = card["mismatches"]
     assert (
-        mismatch["declared_usd_per_mtok"] == declared_pricing(GEMINI)["input_per_mtok"]
+        mismatch["declared_usd_per_mtok"]
+        == declared_pricing(gemini_name())["input_per_mtok"]
     )
     assert mismatch["registry_usd_per_mtok"] == pytest.approx(0.5)
-    assert f"config/cards/{GEMINI}.toml" in card["fix"], (
+    assert f"config/cards/{gemini_name()}.toml" in card["fix"], (
         "the remedy is the declaration — the card is the price of record"
     )
 
@@ -402,7 +412,9 @@ def test_doctor_reports_unverifiable_prices_honestly(tmp_path, capsys, monkeypat
     # The registry stays offline (the suite's default): unverified, never
     # wrong, and never unhealthy.
     checks = run_doctor(capsys)
-    card = next(c for c in checks["model_prices"]["cards"] if c["model"] == GEMINI)
+    card = next(
+        c for c in checks["model_prices"]["cards"] if c["model"] == gemini_name()
+    )
     assert card["status"] == "unverified"
     assert "unreachable" in card["reason"]
 

@@ -1,15 +1,16 @@
 """The deployment's browser — client half.
 
-`locus browse <command>` drives one persistent, headed browser: the agent's eyes and hands on any page — a replay page at a citation, a page it composed, the live site — and the operator's window onto the same, since both look at the same screen. The daemon (`browse_driver`) drives the windows between commands; this module ships one command over the daemon's unix socket, prints the reply, and exits. The first command boots the daemon — concurrent first commands are safe: a lock under the home admits one daemon and every command lands on it — and `quit` shuts the windows, the browser, and the daemon down together. Every command carries the digest of the driver source on disk, so a daemon booted on older code learns it at the next command and reboots itself under that command; the browser is its own process and outlives the daemon, so the reboot costs no window. Browser state lives under `data/browse/` at the deployment root: the Chromium profile (logins persist), the browser's record and window table, the daemon log, the daemon's lock, and screenshots; the socket sits in the system tmpdir at a short path derived from the home.
+`locus browse <command>` drives one persistent, headed browser: the agent's eyes and hands on any page — a replay page at a citation, a page it composed, the live site — and the operator's window onto the same, since both look at the same screen. The daemon (`browse_driver`) drives the windows between commands; this module ships one command over the daemon's unix socket, prints the reply, and exits. The first command boots the daemon — concurrent first commands are safe: a lock under the home admits one daemon and every command lands on it — and `quit` shuts the windows, the browser, and the daemon down together. Every command carries the digest of the driver source on disk, so a daemon booted on older code learns it at the next command and reboots itself under that command; the browser is its own process and outlives the daemon, so the reboot costs no window. Browser state lives under `data/browse/` at the deployment root: the Chromium profile (logins persist), the browser's record and window table, the daemon log, the daemon's lock, the daemon's socket, and screenshots. The socket is bound and reached by its name from inside the home (in_home), since a system caps how long a socket's path may be (104 bytes on macOS) and a deployment root can sit at any depth.
 """
 
 import hashlib
 import json
+import os
 import socket
 import subprocess
 import sys
-import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 HELP = """locus browse drives this deployment's browser — headed, so the operator can watch the same
@@ -67,15 +68,26 @@ def is_help(argv: list[str]) -> bool:
 
 
 def sock_for(home: Path) -> Path:
-    """The daemon's socket, at a short stable path derived from the home — AF_UNIX paths cap at ~104 bytes on macOS, and the deployment root can sit arbitrarily deep."""
-    digest = hashlib.sha1(str(home.resolve()).encode()).hexdigest()[:8]
-    return Path(tempfile.gettempdir()) / f"locus-browse-{digest}.sock"
+    """The daemon's socket, beside the rest of the browser's state under the home."""
+    return home / "driver.sock"
+
+
+@contextmanager
+def in_home(home: Path):
+    """The working directory moved into the home while the daemon binds its socket or a client reaches it, both by the socket's name alone. The daemon and the browse client each do one thing at a time, so nothing else in the process runs while it is moved."""
+    was = Path.cwd()
+    os.chdir(home)
+    try:
+        yield
+    finally:
+        os.chdir(was)
 
 
 def _connect(sock_path: Path) -> socket.socket | None:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        s.connect(str(sock_path))
+        with in_home(sock_path.parent):
+            s.connect(sock_path.name)
         return s
     except OSError:
         s.close()
@@ -90,7 +102,7 @@ def driver_digest() -> str:
 
 
 def run(home: Path | None, argv: list[str], timeout_s: float = 180) -> int:
-    """Ship one command to the deployment's browser daemon, print its reply, return its code. The browser's own documentation is not a deployment fact, so a help invocation renders it from no home at all — which is what lets it answer from outside a clone, like every other command's help. A daemon that finds itself running older code than is on disk answers by shutting down instead — so the command is shipped again to the fresh daemon this boots, which finds the same browser and windows."""
+    """Ship one command to the deployment's browser daemon, print its reply, return its code. The browser's own documentation is not a deployment fact, so a help invocation renders it from no home at all — which is what lets it answer from outside a deployment, like every other command's help. A daemon that finds itself running older code than is on disk answers by shutting down instead — so the command is shipped again to the fresh daemon this boots, which finds the same browser and windows."""
     if is_help(argv):
         print(HELP)
         return 0
@@ -176,12 +188,60 @@ def _reach(home: Path, sock_path: Path, timeout_s: float) -> socket.socket | Non
             time.sleep(0.15)
             s = _connect(sock_path)
         if s is None:
-            print(
-                f"no browser daemon came up within {timeout_s:g}s — see {home / 'driver.log'}",
-                file=sys.stderr,
-            )
+            print(_unanswered(home, sock_path, child, timeout_s), file=sys.stderr)
             return None
     return s
+
+
+def _unanswered(home: Path, sock_path: Path, child, timeout_s: float) -> str:
+    """Why nothing answered at the socket by the deadline, and what clears it. A daemon this command started that is still running is still booting; one that exited found the lock held, and its holder keeps every new daemon out until it is stopped."""
+    waited = f"nothing answered at {sock_path} within {timeout_s:g}s"
+    if child.poll() is None:
+        return (
+            f"{waited}: the daemon this command started, pid {child.pid}, is still "
+            f"booting — see {home / 'driver.log'}"
+        )
+    lock = home / "daemon.lock"
+    holders = _holding(lock)
+    if holders is None:
+        return (
+            f"{waited}, and each daemon this command started found {lock} held; lsof, "
+            f"which names the process holding it, is not on PATH — stop that process and "
+            f"run the command again"
+        )
+    if not holders:
+        return (
+            f"{waited}, and each daemon this command started found {lock} held, by "
+            f"no process still running — run the command again"
+        )
+    pids = " ".join(holders)
+    return (
+        f"{waited}: pid {pids}, running for {_running_for(holders)}, holds {lock} and "
+        f"hasn't answered. If it is still booting, run the command again once it is up; "
+        f"if it is stuck, kill {pids} and run the command again"
+    )
+
+
+def _running_for(pids: list[str]) -> str:
+    """How long each holder has run, as ps says it ([[dd-]hh:]mm:ss)."""
+    found = subprocess.run(
+        ["ps", "-o", "etime=", "-p", ",".join(pids)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return " and ".join(found.stdout.split()) or "a time ps could not say"
+
+
+def _holding(lock: Path) -> list[str] | None:
+    """The pids that have `lock` open, by lsof, or None without lsof: the daemon holds its lock open for its whole life, and nothing else keeps it open."""
+    try:
+        found = subprocess.run(
+            ["lsof", "-t", str(lock)], capture_output=True, text=True, check=False
+        )
+    except FileNotFoundError:
+        return None
+    return found.stdout.split()
 
 
 def _exchange(s: socket.socket, request: dict, timeout_s: float) -> dict | None:

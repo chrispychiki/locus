@@ -10,7 +10,11 @@ from locus.evidence.refusal import Refused
 from mlx_vlm.server import openai
 from PIL import Image
 
-MODEL = local_card("qwen3.6-35b-a3b-6bit").model
+
+def qwen_model() -> str:
+    return local_card("qwen3.6-35b-a3b-6bit").model
+
+
 VISION_BLOCK = "<|vision_start|><|image_pad|><|vision_end|>"
 REASONING = "the checkout button never received the click"
 
@@ -35,7 +39,7 @@ def _call():
 
 def _pull(tool_content):
     return {
-        "model": MODEL,
+        "model": qwen_model(),
         "messages": [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "what happened?"},
@@ -47,7 +51,7 @@ def _pull(tool_content):
 
 def _answered(**extra):
     return {
-        "model": MODEL,
+        "model": qwen_model(),
         "messages": [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "what happened?"},

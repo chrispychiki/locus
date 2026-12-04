@@ -44,7 +44,7 @@ DAY_MS = 86_400_000
 
 
 def bun_install(package):
-    """Install a bun package's modules as its lockfile names them, on every run: a clone carries only the lockfiles, and a lockfile bump changes the modules. When they're current this takes milliseconds."""
+    """Install a bun package's modules as its lockfile names them, on every run: a working tree carries only the lockfiles, and a lockfile bump changes the modules. When they're current this takes milliseconds."""
     require_bun()
     run = subprocess.run(
         ["bun", "install", "--frozen-lockfile"],
@@ -432,12 +432,22 @@ class FakeRenderSession:
         return ScreenshotResult(timestamp=ts, path=str(path), faults={})
 
 
+def own_deployment(folder: Path, monkeypatch) -> Path:
+    """Stand a deployment of the test's own up at `folder`: a git clone's folder, its `.git` a directory, that this Locus counts as the clone it runs from (root.SOURCE), so the code under test finds `folder` as its deployment root from anywhere under it. The one way a test runs against a deployment other than the real one."""
+    from locus.evidence import root
+
+    folder = folder.resolve()
+    (folder / ".git").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(root, "SOURCE", folder)
+    return folder
+
+
 @pytest.fixture(autouse=True)
 def contained(tmp_path):
     """Every test runs from its own directory, with its own environment, restored after.
 
     The deployment root and the credentials the CLI self-serves are both resolved by walking cwd
-    upward, so a test left standing in the clone reads the machine's real `.env` files and writes
+    upward, so a test left standing in the working tree reads the machine's real `.env` files and writes
     its outputs and ledgers into the working tree. Running from `tmp_path` puts the real tree out of
     reach structurally: a test that wants a deployment points the code under test at its own fixture, and
     one that forgets fails loudly instead of quietly borrowing the machine's. os.environ is snapshotted and

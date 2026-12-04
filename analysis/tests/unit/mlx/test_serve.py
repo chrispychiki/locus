@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from _support import own_deployment
 from locus.analysis.mlx import serve
 from locus.analysis.mlx.serve import (
     Admission,
@@ -1718,8 +1720,13 @@ def test_the_boot_refuses_a_count_setting_only_its_shell_holds(monkeypatch):
 
 BOOT_UNTIL_SERVING = """
 import sys
+from pathlib import Path
 import mlx.core as mx
 from locus.analysis.mlx import serve
+from locus.evidence import root
+
+# The deployment it boots in is the test's own, at its cwd (own_deployment, in this process).
+root.SOURCE = Path.cwd().resolve()
 
 serve.install_log_handler = lambda: None
 serve._wired_cap_bytes = lambda: 2**30
@@ -1737,8 +1744,11 @@ serve.main()
 
 
 @pytest.mark.parametrize("slug", ["qwen3.6-35b-a3b-6bit", "gemma-4-26b-a4b-6bit"])
-def test_the_boot_installs_every_patch_for_real(slug):
-    """The boot in a process of its own, every patch the card's family needs installed, the model's files (and Gemma 4's canonical template) from this machine's Hugging Face cache; only the GPU limits and serving are stubbed. A patch whose own source check finds another patch already applied refuses this boot."""
+def test_the_boot_installs_every_patch_for_real(slug, tmp_path, monkeypatch):
+    """The boot in a process of its own, every patch the card's family needs installed, the model's files (and Gemma 4's canonical template) from this machine's Hugging Face cache; only the GPU limits and serving are stubbed. A patch whose own source check finds another patch already applied refuses this boot. It boots in a deployment of its own holding the shipped declarations, so it never reads or writes a real deployment's, wherever the suite runs."""
+    repo = Path(__file__).resolve().parents[4]
+    own_deployment(tmp_path, monkeypatch)
+    shutil.copytree(repo / "config", tmp_path / "config")
     env = {**os.environ, **serve.serving_env(slug), "HF_HUB_OFFLINE": "1"}
     done = subprocess.run(
         [sys.executable, "-c", BOOT_UNTIL_SERVING, slug],
@@ -1746,7 +1756,7 @@ def test_the_boot_installs_every_patch_for_real(slug):
         capture_output=True,
         text=True,
         env=env,
-        cwd=Path(__file__).resolve().parents[4],
+        cwd=tmp_path,
         timeout=300,
     )
     assert done.returncode == 0, done.stderr[-2000:]

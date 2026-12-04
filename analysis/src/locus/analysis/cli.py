@@ -1,6 +1,6 @@
 """The locus CLI.
 
-One events.db in the deployment's `data/` directory — the home of everything the deployment accretes — found from anywhere in the clone. The store is the deployment's own R2 bucket, declared in store/wrangler.toml with S3 keys self-served from store/.env. Time is UTC throughout: a store key's date part is the slice's open day in UTC, and `ae` filters on UTC timestamps.
+One events.db in the deployment's `data/` directory — the home of everything the deployment accretes — found from anywhere under the deployment root. The store is the deployment's own R2 bucket, declared in store/wrangler.toml with S3 keys self-served from store/.env. Time is UTC throughout: a store key's date part is the slice's open day in UTC, and `ae` filters on UTC timestamps.
 
 A slice id is `<padded-open-ms>-<disambiguator>`, stable across loads and re-derived databases.
 
@@ -76,7 +76,7 @@ def _main_opens(args) -> bool:
 
 
 def _declared_dataset() -> str | None:
-    """The AE dataset name for `--help` to name, or None when there is no deployment declaring one — help has to render from anywhere, including outside a clone."""
+    """The AE dataset name for `--help` to name, or None when there is no deployment declaring one — help has to render from anywhere, including outside a deployment."""
     try:
         return _ae_dataset()
     except (Refused, OSError):

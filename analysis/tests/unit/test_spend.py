@@ -9,8 +9,8 @@ from datetime import UTC, datetime
 
 import pytest
 from _analysis_support import (
-    GEMINI,
     gemini_key,  # noqa: F401 — autouse fixture
+    gemini_name,
     paid_conversation,
 )
 from locus.analysis import spend
@@ -32,14 +32,15 @@ PRICES = {
 }
 
 
-REGISTRY_MATCH = {
-    f"gemini/{GEMINI}": {
-        "input_cost_per_token": 2.5e-07,
-        "cache_read_input_token_cost": 2.5e-08,
-        "output_cost_per_token": 1.5e-06,
-        "output_cost_per_reasoning_token": 1.5e-06,
+def registry_match() -> dict:
+    return {
+        f"gemini/{gemini_name()}": {
+            "input_cost_per_token": 2.5e-07,
+            "cache_read_input_token_cost": 2.5e-08,
+            "output_cost_per_token": 1.5e-06,
+            "output_cost_per_reasoning_token": 1.5e-06,
+        }
     }
-}
 
 
 def _ms(*args):
@@ -379,7 +380,7 @@ def test_every_billed_call_lands_on_the_ledger(tmp_path, spend_isolation):
 
     (entry,) = read_ledger(spend_isolation)
     assert entry["usd"] == 0.621, "usage × the card's declared prices"
-    assert entry["model"] == GEMINI
+    assert entry["model"] == gemini_name()
     assert entry["label"] == "answer"
     assert entry["cached_tokens"] == 200_000
     assert entry["record"].endswith("1_answer_meta.json"), (
@@ -521,21 +522,21 @@ def test_spend_report_states_each_periods_spend_against_its_cap(spend_isolation)
 
 
 def test_declared_prices_verify_against_the_registry(spend_isolation, monkeypatch):
-    monkeypatch.setattr(spend, "_fetch_registry", lambda: REGISTRY_MATCH)
-    verdict = verify_prices(GEMINI, PRICES)
+    monkeypatch.setattr(spend, "_fetch_registry", registry_match)
+    verdict = verify_prices(gemini_name(), PRICES)
     assert verdict["status"] == "verified"
     assert "litellm" in verdict["source"]
 
 
 def test_price_drift_names_both_numbers(spend_isolation, monkeypatch):
     repriced = {
-        f"gemini/{GEMINI}": {
-            **REGISTRY_MATCH[f"gemini/{GEMINI}"],
+        f"gemini/{gemini_name()}": {
+            **registry_match()[f"gemini/{gemini_name()}"],
             "input_cost_per_token": 3e-07,
         }
     }
     monkeypatch.setattr(spend, "_fetch_registry", lambda: repriced)
-    verdict = verify_prices(GEMINI, PRICES)
+    verdict = verify_prices(gemini_name(), PRICES)
     assert verdict["status"] == "drift"
     (mismatch,) = verdict["mismatches"]
     assert mismatch == {
@@ -547,13 +548,13 @@ def test_price_drift_names_both_numbers(spend_isolation, monkeypatch):
 
 def test_a_reasoning_rate_apart_from_output_is_drift(spend_isolation, monkeypatch):
     split = {
-        f"gemini/{GEMINI}": {
-            **REGISTRY_MATCH[f"gemini/{GEMINI}"],
+        f"gemini/{gemini_name()}": {
+            **registry_match()[f"gemini/{gemini_name()}"],
             "output_cost_per_reasoning_token": 3e-06,
         }
     }
     monkeypatch.setattr(spend, "_fetch_registry", lambda: split)
-    verdict = verify_prices(GEMINI, PRICES)
+    verdict = verify_prices(gemini_name(), PRICES)
     assert verdict["status"] == "drift"
     (mismatch,) = verdict["mismatches"]
     assert mismatch["field"] == "output_per_mtok (reasoning)", (
@@ -564,13 +565,13 @@ def test_a_reasoning_rate_apart_from_output_is_drift(spend_isolation, monkeypatc
 
 def test_an_absent_registry_key_is_unverified_never_wrong(spend_isolation, monkeypatch):
     monkeypatch.setattr(spend, "_fetch_registry", dict)
-    verdict = verify_prices(GEMINI, PRICES)
+    verdict = verify_prices(gemini_name(), PRICES)
     assert verdict["status"] == "unverified"
-    assert f"gemini/{GEMINI}" in verdict["reason"]
+    assert f"gemini/{gemini_name()}" in verdict["reason"]
 
 
 def test_an_unreachable_registry_is_unverified(spend_isolation):
-    verdict = verify_prices(GEMINI, PRICES)
+    verdict = verify_prices(gemini_name(), PRICES)
     assert verdict["status"] == "unverified"
     assert "unreachable" in verdict["reason"]
 
@@ -580,12 +581,12 @@ def test_the_registry_fetch_is_memoized_for_the_day(spend_isolation, monkeypatch
 
     def fetch():
         fetches.append(1)
-        return REGISTRY_MATCH
+        return registry_match()
 
     monkeypatch.setattr(spend, "_fetch_registry", fetch)
-    verify_prices(GEMINI, PRICES)
-    verify_prices(GEMINI, PRICES)
-    assert len(fetches) == 1, "one attempt per UTC day per machine"
+    verify_prices(gemini_name(), PRICES)
+    verify_prices(gemini_name(), PRICES)
+    assert len(fetches) == 1, "one attempt per UTC day per deployment"
 
 
 def test_a_failed_fetch_is_also_memoized(spend_isolation, monkeypatch):
@@ -596,8 +597,8 @@ def test_a_failed_fetch_is_also_memoized(spend_isolation, monkeypatch):
         raise OSError("offline")
 
     monkeypatch.setattr(spend, "_fetch_registry", fetch)
-    verify_prices(GEMINI, PRICES)
-    verify_prices(GEMINI, PRICES)
+    verify_prices(gemini_name(), PRICES)
+    verify_prices(gemini_name(), PRICES)
     assert len(attempts) == 1, (
         "an offline machine pays one attempt a day, not one per priced call"
     )
@@ -607,8 +608,8 @@ def test_drift_is_said_once_per_process_at_the_paid_call(
     tmp_path, spend_isolation, monkeypatch, capsys
 ):
     repriced = {
-        f"gemini/{GEMINI}": {
-            **REGISTRY_MATCH[f"gemini/{GEMINI}"],
+        f"gemini/{gemini_name()}": {
+            **registry_match()[f"gemini/{gemini_name()}"],
             "input_cost_per_token": 3e-07,
         }
     }
@@ -621,4 +622,4 @@ def test_drift_is_said_once_per_process_at_the_paid_call(
     conversation.get_response()
     stderr = capsys.readouterr().err
     assert stderr.count("price drift") == 1
-    assert f"config/cards/{GEMINI}.toml" in stderr
+    assert f"config/cards/{gemini_name()}.toml" in stderr

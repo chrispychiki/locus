@@ -7,7 +7,7 @@ The profile, with the deployment's paths filled in (the endpoint host is the CLO
     [profile locus]
     region = auto
     endpoint_url = https://<account-id>.r2.cloudflarestorage.com
-    credential_process = <clone>/.venv/bin/locus-r2-credentials --env <clone>/store/.env
+    credential_process = <deployment root>/.venv/bin/locus-r2-credentials --env <deployment root>/store/.env
 
 Locus's own reads never call this; they derive the same keys in-process.
 """
@@ -20,12 +20,12 @@ import time
 from pathlib import Path
 
 from .clock import utc_stamp
-from .cloudflare import r2_endpoint, r2_s3_credentials
+from .cloudflare import R2_TOKEN_IDS, r2_endpoint, r2_s3_credentials
 from .refusal import Refused
 
 
 def _write_profile() -> None:
-    """Append the profile to the AWS config, resolving every fact from the deployment itself (the deployment root from cwd upward, the account id from store/.env). Always prints one disposition line — written, already present (never touched: it may be another clone's), or nothing to write because no account id is declared (the standing state for a non-R2 S3 backend, not an error) — and exits clean in every case: install.sh must keep working whatever the disposition."""
+    """Append the profile to the AWS config, resolving every fact from the deployment itself (the deployment root from cwd upward, the account id from store/.env). Always prints one disposition line — written, already present (never touched: it may be another deployment's), or nothing to write because no account id is declared (the standing state for a non-R2 S3 backend, not an error) — and exits clean in every case: install.sh must keep working whatever the disposition."""
     from .deployment import deployment_root, env_from_files
 
     root = deployment_root()
@@ -88,7 +88,7 @@ def main(argv=None) -> None:
         action="store_true",
         help="write the [profile locus] block into $AWS_CONFIG_FILE (default "
         "~/.aws/config) instead of emitting keys, resolving the account "
-        "id and clone paths from the deployment at cwd; an existing "
+        "id and the deployment root's paths from cwd; an existing "
         "profile is never touched. install.sh's call",
     )
     args = parser.parse_args(argv)
@@ -98,12 +98,18 @@ def main(argv=None) -> None:
         except Refused as refusal:
             raise SystemExit(str(refusal)) from None
         return
+    cache = None
     if args.env:
-        from .deployment import parse_env_file
+        from .deployment import cache_file, parse_env_file
+        from .root import find_root
 
-        declared = parse_env_file(Path(args.env))
+        env = Path(args.env)
+        declared = parse_env_file(env)
         token = declared.get("CLOUDFLARE_API_TOKEN")
         account = declared.get("CLOUDFLARE_ACCOUNT_ID")
+        # The token's id is cached in the deployment the --env file is in; outside one, it isn't.
+        if (root := find_root(env.absolute().parent)) is not None:
+            cache = cache_file(R2_TOKEN_IDS, root)
     else:
         token = os.environ.get("CLOUDFLARE_API_TOKEN")
         account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
@@ -111,7 +117,7 @@ def main(argv=None) -> None:
         raise SystemExit(
             "CLOUDFLARE_API_TOKEN/CLOUDFLARE_ACCOUNT_ID not found — pass --env <path to store/.env>"
         )
-    creds = r2_s3_credentials(account, token)
+    creds = r2_s3_credentials(account, token, cache=cache)
     # The hour expiry makes the caller re-invoke, so a rotated token
     # propagates into long-lived tools without restarting anything.
     expiry = utc_stamp(int(time.time() * 1000) + 3_600_000)

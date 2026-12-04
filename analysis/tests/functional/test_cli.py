@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from _analysis_support import (
-    GEMINI,
+    gemini_name,
 )
 from _cli_support import (
     LOCAL_CARD,
@@ -847,7 +847,7 @@ def test_coverage_names_events_that_belong_to_no_slice(tmp_path, capsys, monkeyp
 
 def test_load_without_a_deployment_fails_loud(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit, match="wrangler.toml"):
+    with pytest.raises(SystemExit, match="not inside a Locus deployment"):
         main(["load"])
 
 
@@ -992,9 +992,9 @@ def test_analyze_model_flag_selects_over_the_roster(tmp_path, capsys, monkeypatc
     from _analysis_support import remark_default
     from locus.analysis.model import cards
 
-    remark_default(monkeypatch, tmp_path, GEMINI, dirname="shipped-cards")
+    remark_default(monkeypatch, tmp_path, gemini_name(), dirname="shipped-cards")
     monkeypatch.setenv("GOOGLE_API_KEY", "test-not-used")
-    assert cards.default_card() == GEMINI
+    assert cards.default_card() == gemini_name()
     local = LOCAL_CARD
     main(["analyze", slice_id, "what happened?", "--model", local])
     assert read_output(capsys)["model"] == local
@@ -1414,7 +1414,7 @@ def test_a_capped_deployment_refuses_a_run_before_it_has_a_home(
 
     _db, _conn, rows = loaded_fixture_db(tmp_path, monkeypatch)
     rid = rows[0]["recorder_slice"]
-    remark_default(monkeypatch, tmp_path, GEMINI, dirname="shipped-cards")
+    remark_default(monkeypatch, tmp_path, gemini_name(), dirname="shipped-cards")
     monkeypatch.setenv("GOOGLE_API_KEY", "test-not-used")
     (spend_isolation / "config" / "spend.toml").write_text("week_usd = 0\n")
 
@@ -1501,11 +1501,13 @@ def test_analyze_defaults_to_the_deployments_default_card(
 
     from _analysis_support import remark_default
 
-    remark_default(monkeypatch, tmp_path, GEMINI, dirname="gemini-marked-cards")
+    remark_default(monkeypatch, tmp_path, gemini_name(), dirname="gemini-marked-cards")
     monkeypatch.delenv("GOOGLE_API_KEY")
     main(["analyze", rows[0]["recorder_slice"], "what happened?"])
     capsys.readouterr()
-    assert seen["model"] == GEMINI, "the declaration picks it; no key needed to pick"
+    assert seen["model"] == gemini_name(), (
+        "the declaration picks it; no key needed to pick"
+    )
 
 
 def test_run_is_absent_from_help_but_parses(capsys):

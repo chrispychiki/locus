@@ -82,7 +82,7 @@ The output is a folder with the question, timestamp-cited answers, and the evide
 
 You fully own and control all data and infra; there are no Locus servers to potentially mishandle your data. The trust boundaries are around CF and Gemini. This does mean you're responsible for handling your customer data appropriately (e.g. GDPR). Unlike most session replay tools, Locus records form input verbatim by default, credentials excepted: the recordings are in your bucket and the liability call is yours. Masking is decided at record time and shapes only future recordings (see [`recorder/README.md`](recorder/README.md#privacy) to mask more).
 
-Everything after capture lives in your clone — the db, the analyses, what your agent has learned about you — so a teammate's clone on the same bucket shares the recordings and none of the rest.
+Everything after capture lives in the deployment root — the db, the analyses, what your agent has learned about you — so a teammate who clones Locus onto the same bucket shares the recordings and none of the rest.
 
 Costs are per use since you're directly billing with CF/Gemini. Inference costs will likely dominate total spend.
 

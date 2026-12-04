@@ -2,8 +2,8 @@
 
 import pytest
 from _analysis_support import (
-    GEMINI,
     gemini_key,  # noqa: F401 — autouse fixture
+    gemini_name,
     paid_conversation,
 )
 from _support import (
@@ -40,7 +40,7 @@ def test_the_engine_refuses_a_capped_paid_analysis_before_rendering(
             conn,
             resolve_window(conn, [best_slice(conn)]),
             question="what happened?",
-            model=GEMINI,
+            model=gemini_name(),
             site_contexts={"site": "w"},
             out_dir=tmp_path / "analysis",
         )
@@ -67,7 +67,7 @@ def test_the_oracle_is_inside_the_wall(distilled_db, tmp_path, spend_isolation):
             lo,
             [],
             "A claim. [00:00.100]",
-            GEMINI,
+            gemini_name(),
             record_root=tmp_path / "grounding",
             conversation_factory=factory,
         )
@@ -91,7 +91,7 @@ def test_price_report_carries_dollars_for_a_priced_model(distilled_db, spend_iso
     from locus.analysis.window import resolve_window
 
     price = price_payload(
-        conn, resolve_window(conn, [best_slice(conn)]), model=GEMINI, **common
+        conn, resolve_window(conn, [best_slice(conn)]), model=gemini_name(), **common
     )
     block = price["pricing"]
     total = price["turn1"]["total_tokens"]

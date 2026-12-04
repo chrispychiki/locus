@@ -201,14 +201,14 @@ def serve_guarded(app, port: int, host: str = "127.0.0.1") -> None:
 def refuse_if_resident(port: int, host: str = "127.0.0.1") -> None:
     """Exit when another server process is alive or a foreign process holds the port.
 
-    Liveness is the pidfile plus signal 0, not the port: uvicorn's graceful shutdown closes the listening sockets and only then waits for in-flight connections (Server.shutdown in uvicorn/server.py — https://github.com/encode/uvicorn — "Stop accepting new connections" via server.close(), then _wait_tasks_to_complete), so the port reads free while a prior server still holds tens of GiB wired. Two resident model instances on one machine is the state it does not recover from. The port check catches only foreign (non-locus) processes squatting on the port. The boot runs this before its first GPU work too, so a boot that will be refused allocates nothing beside the resident server.
+    Liveness is the pidfile plus signal 0, not the port: uvicorn's graceful shutdown closes the listening sockets and only then waits for in-flight connections (Server.shutdown in uvicorn/server.py — https://github.com/encode/uvicorn — "Stop accepting new connections" via server.close(), then _wait_tasks_to_complete), so the port reads free while a prior server still holds tens of GiB wired. Two resident model instances on one machine is the state it does not recover from. The pidfile is the user account's (paths.py), so it catches a server this account runs; the port check catches any other process holding the port, a server another account runs on the same port included. The boot runs this before its first GPU work too, so a boot that will be refused allocates nothing beside the resident server.
     """
     if PIDFILE.exists():
         prior = int(PIDFILE.read_text().strip())
         alive = (
             "Another MLX server (pid {pid}) is {state} — its in-flight generation can "
             "outlive its listening socket, so the port being free proves nothing. One "
-            "resident model per machine. Stop it with scripts/stop-server.sh (SIGTERM, "
+            "resident model per user account. Stop it with scripts/stop-server.sh (SIGTERM, "
             "bounded wait, SIGKILL, verified by process death), then boot."
         )
         try:

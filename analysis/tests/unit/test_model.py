@@ -5,11 +5,11 @@ from pathlib import Path
 
 import pytest
 from _analysis_support import (
-    GEMINI,
     GEMINI_CARD,
     LOCAL_CARD,
     card_body,
     card_roster,
+    gemini_name,
     install_offline_count,
     revised,
 )
@@ -42,7 +42,10 @@ def test_factory_dispatch(tmp_path):
         "qwen3.6-35b-a3b-6bit", "sys", record_dir=tmp_path / "record"
     )
     gemini = make_conversation(
-        GEMINI, "sys", cache_path=tmp_path / "cache.db", record_dir=tmp_path / "record"
+        gemini_name(),
+        "sys",
+        cache_path=tmp_path / "cache.db",
+        record_dir=tmp_path / "record",
     )
     assert isinstance(local, OpenAICompatConversation)
     for conversation in (local, gemini):
@@ -422,7 +425,7 @@ def test_dry_run_refuses_at_the_wire_after_persisting(tmp_path):
 
     gemini = GeminiConversation(
         "sys",
-        card=gemini_card(GEMINI),
+        card=gemini_card(gemini_name()),
         dry_run=True,
         cache_path=tmp_path / "cache.db",
         record_dir=tmp_path / "gemini_payloads",
@@ -1932,7 +1935,7 @@ def test_gemini_rejects_bad_resolution(tmp_path):
     with pytest.raises(ValueError):
         GeminiConversation(
             "sys",
-            card=gemini_card(GEMINI),
+            card=gemini_card(gemini_name()),
             media_resolution={"pulled_screenshots": "ultra"},
             cache_path=tmp_path / "cache.db",
             record_dir=tmp_path / "record",
@@ -1940,7 +1943,7 @@ def test_gemini_rejects_bad_resolution(tmp_path):
     with pytest.raises(ValueError):
         GeminiConversation(
             "sys",
-            card=gemini_card(GEMINI),
+            card=gemini_card(gemini_name()),
             media_resolution={"default": "high"},
             cache_path=tmp_path / "cache.db",
             record_dir=tmp_path / "record",
@@ -1959,7 +1962,7 @@ def test_remote_storage_is_bounded_on_the_path_that_grows_it(tmp_path, monkeypat
     monkeypatch.setattr(gemini, "MAX_STORAGE_BYTES", 1500)
     conversation = GeminiConversation(
         "sys",
-        card=gemini_card(GEMINI),
+        card=gemini_card(gemini_name()),
         cache_path=tmp_path / "cache.db",
         record_dir=tmp_path / "record",
     )
@@ -1999,7 +2002,7 @@ def _gemini_with_uploads(tmp_path, upload):
 
     conversation = GeminiConversation(
         "sys",
-        card=gemini_card(GEMINI),
+        card=gemini_card(gemini_name()),
         cache_path=tmp_path / "cache.db",
         record_dir=tmp_path / "record",
     )
@@ -2068,7 +2071,7 @@ def _interactions_conversation(
 
     from locus.analysis.model.gemini import GeminiConversation
 
-    card = gemini_card(GEMINI)
+    card = gemini_card(gemini_name())
     if thinking_level is not None:
         card = revised(card, thinking_level=thinking_level)
     conversation = GeminiConversation(
@@ -2133,7 +2136,7 @@ def test_exhausted_thinking_retry_is_on_the_record(tmp_path):
     assert wire[0]["generation_config"]["thinking_level"] == "high"
     assert (
         wire[1]["generation_config"]["thinking_level"]
-        == gemini_card(GEMINI).thinking_levels[0]
+        == gemini_card(gemini_name()).thinking_levels[0]
     )
     assert wire[1]["generation_config"]["thinking_summaries"] == "none"
     assert "previous_interaction_id" not in wire[1], (
@@ -2147,9 +2150,10 @@ def test_exhausted_thinking_retry_is_on_the_record(tmp_path):
     )
 
     meta = json.loads((tmp_path / "payloads" / "1_answer_meta.json").read_text())
-    assert meta["config"]["thinking_level"] == gemini_card(GEMINI).thinking_levels[0], (
-        "the recorded config is the one that produced the reply"
-    )
+    assert (
+        meta["config"]["thinking_level"]
+        == gemini_card(gemini_name()).thinking_levels[0]
+    ), "the recorded config is the one that produced the reply"
     assert meta["config"]["interaction_id"] == "v1_good"
     assert (
         meta["usage"]["exhausted_thinking_retry"]["usage"]["total_thought_tokens"]
@@ -2179,7 +2183,7 @@ def test_unusable_reply_lands_its_reported_usage(tmp_path, spend_isolation):
                 interaction_id="v1_cut",
             ),
         ],
-        thinking_level=gemini_card(GEMINI).thinking_levels[0],
+        thinking_level=gemini_card(gemini_name()).thinking_levels[0],
     )
     conversation.add_user_text("q")
     with pytest.raises(UnusableReply, match="incomplete"):
@@ -2388,8 +2392,8 @@ def test_a_chained_reply_bills_every_request_and_sizes_by_the_last(
     assert response.usage_metadata["total_tokens"] == 2807
     assert (
         conversation.context_remaining()
-        == gemini_card(GEMINI).context_tokens
-        - gemini_card(GEMINI).max_output_tokens
+        == gemini_card(gemini_name()).context_tokens
+        - gemini_card(gemini_name()).max_output_tokens
         - 1507
     ), "the summed total counts the conversation once per request"
     meta = json.loads((tmp_path / "payloads" / "1_answer_meta.json").read_text())
@@ -2420,8 +2424,8 @@ def test_gemini_context_left_anchors_on_the_wire_usage(tmp_path, monkeypatch):
 
     conversation.get_response()
     base = (
-        gemini_card(GEMINI).context_tokens
-        - gemini_card(GEMINI).max_output_tokens
+        gemini_card(gemini_name()).context_tokens
+        - gemini_card(gemini_name()).max_output_tokens
         - 5000
     )
     assert conversation.context_remaining() == base, (
@@ -2563,7 +2567,7 @@ def test_a_failed_call_leaves_its_content_pending(tmp_path):
 
     conversation = GeminiConversation(
         "sys",
-        card=gemini_card(GEMINI),
+        card=gemini_card(gemini_name()),
         cache_path=tmp_path / "cache.db",
         record_dir=tmp_path / "payloads",
     )
@@ -2919,7 +2923,7 @@ def test_a_model_bound_backend_cannot_be_built_without_a_record_home(tmp_path):
     with pytest.raises(TypeError, match="record_dir"):
         GeminiConversation(
             "sys",
-            card=gemini_card(GEMINI),
+            card=gemini_card(gemini_name()),
             dry_run=True,
             cache_path=tmp_path / "cache.db",
         )

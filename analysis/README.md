@@ -63,7 +63,7 @@ Each model has a card, one file in `config/cards/` under the deployment root, an
   Every Gemini card declares prices; the shipped local cards declare none and spend nothing.
   The spend block of `locus status` reports each period's spend against its cap, and on a priced model the price report states the turn-1 input dollars — to budget a multi-analysis investigation, do the arithmetic yourself over those two surfaces.
 - **Declared prices are the record; the registry is the check.** Enforcement reads only the card's declared prices.
-  They are verified best-effort against LiteLLM's public price registry wherever a price is stated (the price report, the first billed call of a process, `locus doctor`) — fetched at most once per UTC day per machine, loud on a mismatch with both numbers, and honestly `unverified` when the model is unlisted or the registry unreachable.
+  They are verified best-effort against LiteLLM's public price registry wherever a price is stated (the price report, the first billed call of a process, `locus doctor`) — fetched at most once per UTC day per deployment, loud on a mismatch with both numbers, and honestly `unverified` when the model is unlisted or the registry unreachable.
 
 ## Grounding
 
@@ -84,7 +84,7 @@ sudo sysctl iogpu.wired_limit_mb=<mb>   # the operator's dial — set from what 
 scripts/start-server.sh qwen3.6-35b-a3b-6bit
 ```
 
-The script detaches the server, logs it to `data/mlx/serve.log` under the deployment root, and returns when it answers, which it does only once the model has loaded — or fails with the log's tail when it doesn't, a model that fails to load included. `uv run locus-mlx-serve <card name>` is the same server in the foreground. Either way it refuses to boot with the sysctl unset, or while another local model server is running on the machine, whichever clone booted it: two resident models is a state a machine does not recover from.
+The script detaches the server, logs it to `data/mlx/serve.log` under the deployment root, and returns when it answers, which it does only once the model has loaded — or fails with the log's tail when it doesn't, a model that fails to load included. `uv run locus-mlx-serve <card name>` is the same server in the foreground. Either way it refuses to boot with the sysctl unset, or while another local model server is running in the same user account, whichever deployment booted it, or anything else holds its port, a server in another account included: two resident models is a state a machine does not recover from.
 
 The sysctl is the ceiling on the memory MLX wires. MLX wires what it allocates up to it, so it is a cap and never a reservation; the OS cannot reclaim the wired portion while the GPU works, and gets it back once the GPU idles.
 

@@ -28,6 +28,6 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 # distill/ and vendor/ stay out of the wheel: distillation imports distill/'s npm packages, so
-# locus-evidence runs from its clone, where assets.py finds both.
+# locus-evidence runs from its working tree, where assets.py finds both.
 [tool.hatch.build.targets.wheel]
 packages = ["src/locus"]

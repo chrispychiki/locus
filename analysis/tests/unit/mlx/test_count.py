@@ -11,8 +11,14 @@ from locus.analysis.model.cards import local_card
 from locus.evidence.refusal import Refused
 from PIL import Image
 
-CARD = local_card("qwen3.6-35b-a3b-6bit")
-MODEL = CARD.model
+
+def qwen_card():
+    return local_card("qwen3.6-35b-a3b-6bit")
+
+
+def qwen_model() -> str:
+    return qwen_card().model
+
 
 SERVER_MEASURED = [
     ((1, 1), 66),
@@ -27,7 +33,7 @@ SERVER_MEASURED = [
 
 def _request(parts, **extra):
     return {
-        "model": MODEL,
+        "model": qwen_model(),
         "messages": [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": parts},
@@ -38,7 +44,7 @@ def _request(parts, **extra):
 
 @pytest.mark.parametrize("size,expected", SERVER_MEASURED)
 def test_an_image_costs_what_the_server_counted(size, expected):
-    assert count.image_tokens(MODEL, *size) == expected
+    assert count.image_tokens(qwen_model(), *size) == expected
 
 
 def test_an_image_counts_by_its_size_alone(tmp_path):
@@ -76,7 +82,7 @@ def test_the_tool_declarations_and_the_thinking_switch_are_counted():
 
 
 def test_image_geometry_sizes_any_viewport_to_the_per_image_token_value():
-    cell = count.grid(MODEL)
+    cell = count.grid(qwen_model())
     for size, value in [
         ((390, 663), 600),
         ((390, 844), 1200),
@@ -84,31 +90,33 @@ def test_image_geometry_sizes_any_viewport_to_the_per_image_token_value():
         ((2560, 1323), 1200),
         ((390, 12000), 600),
     ]:
-        width, height = budget.image_geometry(MODEL, *size, value)
-        cost = count.image_tokens(MODEL, width, height)
+        width, height = budget.image_geometry(qwen_model(), *size, value)
+        cost = count.image_tokens(qwen_model(), width, height)
         assert cost <= value, "the image's full cost fits the value"
         assert cost > value * 0.9, (
             "the image costs within 10% of the value at any viewport size"
         )
         assert width % cell == 0 and height % cell == 0, "the size lands on the grid"
-        assert count.processed_size(MODEL, width, height) == (width, height), (
+        assert count.processed_size(qwen_model(), width, height) == (width, height), (
             "the processor encodes the screenshot at its own size"
         )
 
 
 def test_the_least_value_gets_the_viewports_smallest_size_the_processor_encodes():
-    size = budget.image_geometry(MODEL, 1920, 921, 66)
+    size = budget.image_geometry(qwen_model(), 1920, 921, 66)
     assert size == (384, 192)
-    assert count.processed_size(MODEL, *size) == size, "drawn as encoded"
-    assert count.image_tokens(MODEL, *size) == 74, (
+    assert count.processed_size(qwen_model(), *size) == size, "drawn as encoded"
+    assert count.image_tokens(qwen_model(), *size) == 74, (
         "the processor enlarges any smaller size at this shape"
     )
 
 
 def test_the_processor_sizes_by_its_own_rule():
-    assert count.grid(MODEL) == 32
-    assert count.processed_size(MODEL, 1120, 544) == (1120, 544), "on the grid, as is"
-    assert count.processed_size(MODEL, 1000, 500) == (992, 512), (
+    assert count.grid(qwen_model()) == 32
+    assert count.processed_size(qwen_model(), 1120, 544) == (1120, 544), (
+        "on the grid, as is"
+    )
+    assert count.processed_size(qwen_model(), 1000, 500) == (992, 512), (
         "off it, rounded to cells"
     )
 
@@ -135,14 +143,14 @@ def _cell_budget_under(monkeypatch, max_pixels):
     for name in SIZING_CACHES:
         getattr(count, name).cache_clear()
     try:
-        return count._cell_budget(MODEL)
+        return count._cell_budget(qwen_model())
     finally:
         for name in SIZING_CACHES:
             getattr(count, name).cache_clear()
 
 
 def test_the_cell_budget_is_the_processors_pixel_limit_in_whole_cells(monkeypatch):
-    assert count._cell_budget(MODEL) == 4096 * 4096 // 32**2
+    assert count._cell_budget(qwen_model()) == 4096 * 4096 // 32**2
     assert _cell_budget_under(monkeypatch, 1300 * 1024 + 500) == 1300
 
 
@@ -152,7 +160,7 @@ def test_a_pixel_limit_under_one_cell_fails_loud(monkeypatch):
 
 
 def test_the_processor_encodes_from_its_smallest_image_to_its_budget():
-    assert count._image_token_range(MODEL) == (66, 16386), (
+    assert count._image_token_range(qwen_model()) == (66, 16386), (
         "a one-cell image enlarged to the processor's least pixels, and 4096x4096 at its most"
     )
 
@@ -167,20 +175,20 @@ def test_a_card_value_outside_what_the_processor_encodes_is_refused(monkeypatch)
     from locus.analysis.model import cards
 
     for value in (65, 16387):
-        outside = {**CARD.image_tokens, "pulled_screenshots": value}
+        outside = {**qwen_card().image_tokens, "pulled_screenshots": value}
         monkeypatch.setattr(
             cards,
             "local_card",
-            lambda name, table=outside: revised(CARD, image_tokens=table),
+            lambda name, table=outside: revised(qwen_card(), image_tokens=table),
         )
         count._check_image_tokens.cache_clear()
         with pytest.raises(
             Refused, match="smallest image costs 66 tokens and its largest 16386"
         ):
-            count._check_image_tokens(MODEL)
-    monkeypatch.setattr(cards, "local_card", lambda name: CARD)
+            count._check_image_tokens(qwen_model())
+    monkeypatch.setattr(cards, "local_card", lambda name: qwen_card())
     count._check_image_tokens.cache_clear()
-    count._check_image_tokens(MODEL)
+    count._check_image_tokens(qwen_model())
 
 
 def test_an_unjudged_upstream_refuses_to_count(monkeypatch):
@@ -190,8 +198,8 @@ def test_an_unjudged_upstream_refuses_to_count(monkeypatch):
 
 
 def test_a_processor_of_another_familys_module_refuses_to_count():
-    with count._serving(MODEL):
-        processor, _ = count._resources(MODEL)
+    with count._serving(qwen_model()):
+        processor, _ = count._resources(qwen_model())
     with pytest.raises(Refused, match="judged on for family gemma4"):
         count._verify_processor(processor, "gemma4")
 
@@ -202,8 +210,8 @@ def test_an_image_processor_outside_the_judged_module_refuses_to_count():
     class Unjudged:
         patch_size, merge_size = 16, 2
 
-    with count._serving(MODEL):
-        processor, _ = count._resources(MODEL)
+    with count._serving(qwen_model()):
+        processor, _ = count._resources(qwen_model())
     held = processor.image_processor
     processor.image_processor = Unjudged()
     try:
@@ -278,7 +286,7 @@ def test_the_models_files_are_found_without_the_network(monkeypatch):
 
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket, "create_connection", refuse)
-    assert (count._local_files(MODEL) / "config.json").exists()
+    assert (count._local_files(qwen_model()) / "config.json").exists()
 
 
 def test_a_count_setting_only_this_shell_holds_is_not_read(tmp_path, monkeypatch):

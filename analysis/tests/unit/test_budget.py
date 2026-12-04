@@ -9,11 +9,12 @@ import math
 
 import pytest
 from _analysis_support import (
-    GEMINI,
     OFFLINE_GRID,
+    gemini_name,
     install_offline_count,
     offline_image_tokens,
 )
+from _support import own_deployment
 from locus.analysis import budget
 from locus.analysis.budget import CostModel, Count, price_payload, window_payload
 from locus.analysis.model.cards import gemini_card
@@ -25,6 +26,12 @@ from locus.evidence.kinds import Kind
 from locus.evidence.rrweb_constants import EventType, IncrementalSource
 
 LOCAL_CARD = "qwen3.6-35b-a3b-6bit"
+
+
+@pytest.fixture(autouse=True)
+def deployment(tmp_path, monkeypatch):
+    """Each test prices in a deployment of its own, at its cwd: a local count keeps its blank screenshots in the deployment's data/."""
+    own_deployment(tmp_path, monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -298,6 +305,11 @@ def test_a_local_price_is_the_request_a_run_sends(conn):
     assert _local(conn, [1], moments, tools=()).text_tokens == _words(texts)
 
 
+def test_a_local_count_leaves_no_blanks_behind(conn, tmp_path):
+    _local(conn, [1], {1: [2_000]})
+    assert list((tmp_path / "data" / "cache" / "pricing").iterdir()) == []
+
+
 def test_a_moment_before_any_viewport_is_unpriceable(conn):
     with pytest.raises(ValueError, match="no viewport"):
         _local(conn, [1], {1: [999]})
@@ -309,7 +321,7 @@ def test_gemini_text_is_counted_by_counttokens_and_screenshots_at_their_tier(
     from locus.analysis.model import gemini
 
     monkeypatch.setattr(gemini, "count_text_tokens", lambda model, texts: _words(texts))
-    model, _, _ = budget.cost_model_for(GEMINI)
+    model, _, _ = budget.cost_model_for(gemini_name())
     window = resolve_window(conn, [1])
     moments = screenshot_moments(conn, window)
     (counted,) = model.count(
@@ -323,7 +335,7 @@ def test_gemini_text_is_counted_by_counttokens_and_screenshots_at_their_tier(
         site_contexts={"site": SITE},
         moments=moments,
     )
-    tiers = gemini_card(GEMINI).media_resolution
+    tiers = gemini_card(gemini_name()).media_resolution
     tier = tiers.get("activity_screenshots", tiers.get("pulled_screenshots"))
     assert counted == Count(
         _words(texts),
@@ -346,11 +358,11 @@ def test_gemini_counts_every_measured_set_at_once(conn, monkeypatch):
         return _words(texts)
 
     monkeypatch.setattr(gemini, "count_text_tokens", count_text_tokens)
-    model, context, _ = budget.cost_model_for(GEMINI)
+    model, context, _ = budget.cost_model_for(gemini_name())
     price = price_payload(
         conn,
         resolve_window(conn, [1, 2, 3]),
-        model=GEMINI,
+        model=gemini_name(),
         prompts=_prompts,
         site_contexts={"site": SITE},
         cost_model=model,
@@ -359,7 +371,7 @@ def test_gemini_counts_every_measured_set_at_once(conn, monkeypatch):
     )
     from locus.analysis.model.cards import gemini_card
 
-    tiers = gemini_card(GEMINI).media_resolution
+    tiers = gemini_card(gemini_name()).media_resolution
     tier = gemini.image_tier_tokens(
         tiers.get("activity_screenshots", tiers.get("pulled_screenshots"))
     )

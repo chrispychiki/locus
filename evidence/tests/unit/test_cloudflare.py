@@ -17,16 +17,11 @@ ACCOUNT = "acc1234567890"
 TOKEN = "cf-token-value"
 
 
-def _isolate_cache(monkeypatch, tmp_path):
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-
-
 def test_the_r2_secret_is_the_token_hashed_locally(monkeypatch, tmp_path):
-    _isolate_cache(monkeypatch, tmp_path)
     verify = FakeVerify({"success": True, "result": {"id": "tokenid42"}})
     monkeypatch.setattr(urllib.request, "urlopen", verify)
 
-    creds = r2_s3_credentials(ACCOUNT, TOKEN)
+    creds = r2_s3_credentials(ACCOUNT, TOKEN, cache=tmp_path / "ids.json")
     assert creds == {
         "endpoint": f"https://{ACCOUNT}.r2.cloudflarestorage.com",
         "access_key_id": "tokenid42",
@@ -42,18 +37,16 @@ def test_the_r2_secret_is_the_token_hashed_locally(monkeypatch, tmp_path):
 def test_the_token_id_is_fetched_once_and_the_secret_never_persisted(
     monkeypatch, tmp_path
 ):
-    from locus.evidence.cloudflare import _r2_token_id_cache_path
-
-    _isolate_cache(monkeypatch, tmp_path)
+    cache = tmp_path / "data" / "ids.json"
     verify = FakeVerify({"success": True, "result": {"id": "tokenid42"}})
     monkeypatch.setattr(urllib.request, "urlopen", verify)
 
-    first = r2_s3_credentials(ACCOUNT, TOKEN)
-    second = r2_s3_credentials(ACCOUNT, TOKEN)
+    first = r2_s3_credentials(ACCOUNT, TOKEN, cache=cache)
+    second = r2_s3_credentials(ACCOUNT, TOKEN, cache=cache)
     assert first == second
     assert len(verify.requests) == 1, "the id is stable and not secret — cache it"
 
-    cached = _r2_token_id_cache_path().read_text()
+    cached = cache.read_text()
     assert "tokenid42" in cached
     assert TOKEN not in cached
     assert first["secret_access_key"] not in cached, (
@@ -61,10 +54,22 @@ def test_the_token_id_is_fetched_once_and_the_secret_never_persisted(
     )
 
 
+def test_without_a_cache_the_id_is_fetched_every_call_and_nothing_written(
+    monkeypatch, tmp_path
+):
+    verify = FakeVerify({"success": True, "result": {"id": "tokenid42"}})
+    monkeypatch.setattr(urllib.request, "urlopen", verify)
+
+    r2_s3_credentials(ACCOUNT, TOKEN, cache=None)
+    r2_s3_credentials(ACCOUNT, TOKEN, cache=None)
+    assert len(verify.requests) == 2
+    assert not any(tmp_path.iterdir())
+
+
 def test_a_different_token_under_the_same_account_is_a_cache_miss(
     monkeypatch, tmp_path
 ):
-    _isolate_cache(monkeypatch, tmp_path)
+    cache = tmp_path / "ids.json"
     ids = iter(["idA", "idB"])
     calls = []
 
@@ -77,20 +82,23 @@ def test_a_different_token_under_the_same_account_is_a_cache_miss(
     monkeypatch.setattr(
         urllib.request, "urlopen", Rotating({"success": True, "result": {}})
     )
-    assert r2_s3_credentials(ACCOUNT, "token-one")["access_key_id"] == "idA"
-    assert r2_s3_credentials(ACCOUNT, "token-two")["access_key_id"] == "idB"
+    assert (
+        r2_s3_credentials(ACCOUNT, "token-one", cache=cache)["access_key_id"] == "idA"
+    )
+    assert (
+        r2_s3_credentials(ACCOUNT, "token-two", cache=cache)["access_key_id"] == "idB"
+    )
     assert len(calls) == 2, "a rotated token must never reuse the old key id"
 
 
 def test_a_rejected_token_fails_loud(monkeypatch, tmp_path):
-    _isolate_cache(monkeypatch, tmp_path)
     monkeypatch.setattr(
         urllib.request,
         "urlopen",
         FakeVerify({"success": False, "errors": [{"message": "Invalid token"}]}),
     )
     with pytest.raises(RuntimeError, match="token verify failed"):
-        r2_s3_credentials(ACCOUNT, TOKEN)
+        r2_s3_credentials(ACCOUNT, TOKEN, cache=tmp_path / "ids.json")
 
 
 def test_a_cloudflare_only_plane_fails_loud_on_a_missing_declaration(monkeypatch):

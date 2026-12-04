@@ -13,7 +13,7 @@ An unknown key refuses loud rather than silently not limiting: a typo'd cap is e
 **The ledger** is `spend.jsonl` beside the deployment's events.db — append-only JSON lines, one per billed call, each carrying the UTC epoch-ms timestamp, model, dollars, the token breakdown (fresh input, cached input, output, thoughts; an exhausted-thinking retry's burned attempt folded in), and the path of the persisted meta.json its usage came from. Appends are single O_APPEND writes, safe under concurrent analyses; the ledger records what the wire reported, nothing more and nothing less — a call that dies before the wire reports usage leaves no entry, and a call that fails after the wire reported usage (a terminal status with no usable reply) lands that reported usage all the same. A torn or corrupt line fails every read loud, naming the file and line: spend truth that cannot be read must never silently read as less spend.
 
 **Dollars are usage × declared card prices** (the card's `pricing` block in config/cards/, USD per million tokens: `input_per_mtok`, `cached_input_per_mtok`, `output_per_mtok`; thinking tokens bill at the output rate).
-The card is a price cache, and enforcement reads only it — but it is verified best-effort against LiteLLM's public price registry wherever a price is stated (the price report, the first paid call of a process, `locus doctor`): the fetch is memoized per UTC day per machine, a mismatch is named loud with both numbers, and an absent key or unreachable registry reports honestly as unverified, never as wrong.
+The card is a price cache, and enforcement reads only it — but it is verified best-effort against LiteLLM's public price registry wherever a price is stated (the price report, the first paid call of a process, `locus doctor`): the fetch is memoized per UTC day per deployment, a mismatch is named loud with both numbers, and an absent key or unreachable registry reports honestly as unverified, never as wrong.
 """
 
 import json
@@ -311,10 +311,10 @@ def spend_report(now_ms: int | None = None) -> dict:
 
 
 def _memo_path() -> Path:
-    """The registry memo's home: one per machine (locus.evidence.deployment.machine_cache_dir) — the registry's prices belong to no deployment, and the memo exists to hold the fetch to once per UTC day."""
-    from locus.evidence.deployment import machine_cache_dir
+    """The registry memo's home: the deployment's data/cache/."""
+    from locus.evidence.deployment import cache_file
 
-    return machine_cache_dir() / "price_registry_memo.json"
+    return cache_file("price_registry_memo.json")
 
 
 def _fetch_registry() -> dict:

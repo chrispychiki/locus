@@ -19,7 +19,7 @@ def offline_count(monkeypatch):
     # The suite's deployment is the test's tmp_path, never this machine: no
     # banked key may leak in (a real key would let a Gemini card construct
     # and spend), and main()'s env self-serve walks cwd upward, which would
-    # re-bank it from the real clone.
+    # re-bank it from the real deployment.
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.setattr("locus.evidence.deployment.env_from_files", dict)
 
@@ -40,9 +40,10 @@ def shipped_definition(tmp_path):
 
 
 def deploy_at(monkeypatch, root: Path) -> None:
-    """The deployment the CLI and the analyses it resolves (resolve.py) find, at `root`."""
+    """The deployment the CLI, the analyses it resolves (resolve.py) and everything it calls find, at `root`."""
     monkeypatch.setattr("locus.analysis.cli.deployment_root", lambda: root)
     monkeypatch.setattr("locus.analysis.resolve.deployment_root", lambda: root)
+    monkeypatch.setattr("locus.evidence.deployment.deployment_root", lambda: root)
 
 
 def data_home(tmp_path: Path) -> Path:

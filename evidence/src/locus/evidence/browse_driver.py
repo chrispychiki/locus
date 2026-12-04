@@ -1037,7 +1037,7 @@ class Driver:
 
 
 def main() -> None:
-    from .browse import driver_digest, sock_for
+    from .browse import driver_digest, in_home, sock_for
 
     home = Path(sys.argv[1])
     home.mkdir(parents=True, exist_ok=True)
@@ -1055,7 +1055,8 @@ def main() -> None:
     sock_path = sock_for(home)
     sock_path.unlink(missing_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(sock_path))
+    with in_home(home):
+        server.bind(sock_path.name)
     # Commands are served one at a time, so clients queue here while one runs; the
     # backlog holds them, and a connect refused means no daemon, never a busy one.
     server.listen(64)

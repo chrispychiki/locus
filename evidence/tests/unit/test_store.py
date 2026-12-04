@@ -3,15 +3,11 @@ import urllib.request
 from datetime import UTC, datetime
 
 import pytest
-from _support import FakeVerify
+from _support import FakeVerify, own_deployment
 from locus.evidence.store import S3Store, store_for
 
 ACCOUNT = "acc1234567890"
 TOKEN = "cf-token-value"
-
-
-def _isolate_cache(monkeypatch, tmp_path):
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
 
 
 def test_store_for_interprets_urls_and_fails_loud(monkeypatch):
@@ -39,7 +35,7 @@ def test_store_for_interprets_urls_and_fails_loud(monkeypatch):
 def test_an_r2_store_self_serves_keys_and_endpoint_from_the_declaration(
     monkeypatch, tmp_path
 ):
-    _isolate_cache(monkeypatch, tmp_path)
+    own_deployment(tmp_path, monkeypatch)
     monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", ACCOUNT)
     monkeypatch.setenv("CLOUDFLARE_API_TOKEN", TOKEN)
@@ -56,12 +52,14 @@ def test_an_r2_store_self_serves_keys_and_endpoint_from_the_declaration(
     assert (
         store.client.meta.endpoint_url == f"https://{ACCOUNT}.r2.cloudflarestorage.com"
     )
+    assert (
+        "tokenid42" in (tmp_path / "data" / "cache" / "r2_token_ids.json").read_text()
+    )
 
 
 def test_an_operators_own_aws_keys_are_never_overridden(monkeypatch, tmp_path):
     from locus.evidence import store as store_module
 
-    _isolate_cache(monkeypatch, tmp_path)
     monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", ACCOUNT)
     monkeypatch.setenv("CLOUDFLARE_API_TOKEN", TOKEN)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAOPERATOR")

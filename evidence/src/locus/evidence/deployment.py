@@ -1,9 +1,9 @@
 """The deployment — the one anchor everything per-deployment hangs off, and its declared facts.
 
-The root is the directory holding store/wrangler.toml, found from cwd upward because the agent always runs inside the clone.
+The deployment root is the folder of the git clone the running Locus comes from, found from cwd; a git worktree, or any other repository, is refused. root.py holds that rule and says why.
 Two directories beneath it are named once here.
 CONFIG_DIR holds the deployment-wide operator declarations — the spend walls, the session definition, the card roster; package-owned declarations (store/wrangler.toml, deploy.config.toml, the facade) stay with the machinery that reconciles them.
-DATA_DIR holds everything the deployment accretes: the single events.db and the families derived beside it, the run logs, the spend ledger, the deployment's browser, and the operator's context and memory files.
+DATA_DIR holds everything the deployment accretes: the single events.db and the families derived beside it, the run logs, the spend ledger, the deployment's browser, the operator's context and memory files, and, under CACHE_DIR, the caches and the scratch a command works in, any of which can be deleted while no Locus command runs, at the cost evidence/README.md's tree gives for each.
 Consumers append their file and family names to `deployment_root() / CONFIG_DIR` and `deployment_root() / DATA_DIR`; nothing creates a directory eagerly — each writer makes the parents it needs.
 
 Every fact the deployment declares resolves through here, from the artifact that owns it: credentials from the `.env` files on disk, the bucket and worker name from store/wrangler.toml, the AE dataset from its binding there, the worker's origin from the worker name on the account's own workers.dev subdomain. Consumers call these instead of restating a value or requiring a hand-set variable, so a credentialed affordance works the same from the CLI, a library caller, or a test.
@@ -11,33 +11,64 @@ Every fact the deployment declares resolves through here, from the artifact that
 
 import json
 import os
+import shutil
+import tempfile
 import tomllib
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from .cloudflare import CF_API
 from .refusal import Refused
+from .root import find_root, refusal
 
 DATA_DIR = "data"
 CONFIG_DIR = "config"
-
-
-def machine_cache_dir() -> Path:
-    """The machine-level locus cache — DATA_DIR's counterpart for facts that belong to the machine or a credential rather than to any one deployment (the Gemini upload cache, the R2 token-id lookup, the price-registry memo, the mlx server's one-resident-model pidfile). XDG-resolved: $XDG_CACHE_HOME when set, else ~/.cache, `locus/` beneath; consumers append their file names and make the parents they need."""
-    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
-    return Path(base) / "locus"
+# The caches' folder, under DATA_DIR.
+CACHE_DIR = "cache"
 
 
 def deployment_root() -> Path:
-    for directory in (Path.cwd(), *Path.cwd().parents):
-        if (directory / "store" / "wrangler.toml").exists():
-            return directory
-    raise Refused(
-        f"not inside a Locus deployment: no store/wrangler.toml found from "
-        f"{Path.cwd()} upward — run this from inside the clone; the setup "
-        f"skill has the steps"
-    )
+    """The deployment root the working directory is in (root.py). Refused when there is none."""
+    root = find_root(Path.cwd())
+    if root is None:
+        raise Refused(refusal(Path.cwd()))
+    return root
+
+
+def cache_file(name: str, root: Path | None = None) -> Path:
+    """A cache's file under a deployment's data/cache/, its folder made: the deployment the working directory is in, or the one at the deployment root `root`."""
+    path = (root or deployment_root()) / DATA_DIR / CACHE_DIR / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@contextmanager
+def scratch(family: str) -> Iterator[Path]:
+    """A folder of the block's own, data/cache/<family>/<pid>-<suffix>/, for files a command needs on disk only while it works, removed when the block ends. A killed process leaves its folder behind; the next scratch of the family removes every folder whose process is gone."""
+    family_dir = cache_file(family)
+    family_dir.mkdir(exist_ok=True)
+    for left in family_dir.iterdir():
+        pid = left.name.partition("-")[0]
+        if pid.isdigit() and not _running(int(pid)):
+            shutil.rmtree(left, ignore_errors=True)
+    folder = Path(tempfile.mkdtemp(prefix=f"{os.getpid()}-", dir=family_dir))
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -56,7 +87,7 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 
 def env_from_files() -> dict[str, str]:
-    """The credentials the clone declares on disk, read but not exported. Every level from cwd upward is read — `.env.local`, then `.env`, then the store package's `store/.env`, nearest level first — and the first value seen for a name wins. The deploy keeps the Cloudflare token in `store/.env` (wrangler auto-reads a `.env` in its own directory) and Locus reads that same file for R2 access."""
+    """The credentials the deployment declares on disk, read but not exported. Every level from cwd upward is read — `.env.local`, then `.env`, then the store package's `store/.env`, nearest level first — and the first value seen for a name wins. The deploy keeps the Cloudflare token in `store/.env` (wrangler auto-reads a `.env` in its own directory) and Locus reads that same file for R2 access."""
     found: dict[str, str] = {}
     for directory in (Path.cwd(), *Path.cwd().parents):
         for env_file in (
@@ -72,7 +103,7 @@ def env_from_files() -> dict[str, str]:
 
 
 def export_declared() -> None:
-    """Export what the clone declares, so an operator-given token reaches the tools with no manual export. An already-set environment variable wins over every file."""
+    """Export what the deployment declares, so an operator-given token reaches the tools with no manual export. An already-set environment variable wins over every file."""
     for key, value in env_from_files().items():
         os.environ.setdefault(key, value)
 

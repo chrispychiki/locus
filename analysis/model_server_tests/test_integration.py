@@ -72,7 +72,7 @@ def chat(
 
 
 def last_rendered_prompt() -> str:
-    """The rendering the server recorded for the last request it took — read from this clone, where the server under test was booted. The record is the latest request's, so a test reading it is marked reads_rendering, which keeps the suite's other requests out until it is done (conftest); a request from outside the suite in between still overwrites it."""
+    """The rendering the server recorded for the last request it took — read from the deployment the server under test was booted in. The record is the latest request's, so a test reading it is marked reads_rendering, which keeps the suite's other requests out until it is done (conftest); a request from outside the suite in between still overwrites it."""
     from contextlib import chdir
 
     from locus.analysis.mlx.paths import rendered_prompt
